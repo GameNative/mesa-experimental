@@ -140,6 +140,18 @@ implementation exists only as two symbol names (10 368 B and 14 944 B).
 upstream MR it came from; or a compute test that pins the expected results so an implementation has
 something to be wrong against.
 
+## 2026-12-06 · P6 mesh / task · blocked on design, not on effort
+
+2 000+ LoC across a new `tu_mesh.cc`, a NIR lowering with AQE workgroup metadata, cmd-buffer
+dispatch plumbing and a passthrough VS blob. Two designs exist and neither is recoverable from the
+binary: GameHub's (internals unknown — `emit_mesh_aqe_metadata_init`, `mesh_aqe_pointer`,
+`task_workgroup_id` are names only) and ours (`tu_mesh_ring` + chunk tables, which already failed as a
+driver). **Where the decode starts:** `RE-NOTES.md` §4 — the symbol table for the mesh functions, and the
+correction that `a8xx_mesh_passthrough_vs` is not a shader blob.
+
+The AQE metadata layout is the load-bearing unknown: without it the dispatch packet and the
+passthrough shader cannot agree on the workgroup table.
+
 ## 2026-12-06 · P5 semantics read · no code
 
 Read the producer (`vtn_cmat.c`), upstream's flexible-dimension splitter and RADV's 1 546-line

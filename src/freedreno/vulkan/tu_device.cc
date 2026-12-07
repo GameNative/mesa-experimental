@@ -378,6 +378,8 @@ get_device_extensions(const struct tu_physical_device *device,
       .EXT_load_store_op_none = true,
       .EXT_map_memory_placed = true,
       .EXT_memory_budget = true,
+      /* Opt-in: the AQE emulation has a command stream but no pipeline. */
+      .EXT_mesh_shader = getenv("TU_MESH") != NULL,
       .EXT_multi_draw = true,
       .EXT_multisampled_render_to_single_sampled = true,
       .EXT_mutable_descriptor_type = true,
@@ -893,6 +895,16 @@ tu_get_features(struct tu_physical_device *pdevice,
     */
    features->cooperativeMatrix = getenv("TU_COOPMAT") != NULL;
 
+   /* VK_EXT_mesh_shader
+    *
+    * Same opt-in as VK_KHR_cooperative_matrix: tu_CmdDrawMeshTasks{Indirect}EXT
+    * exist and emit the AQE dispatch packet, but there is no mesh pipeline, no
+    * shader lowering and no AQE buffer behind them yet, so the extension is
+    * only advertised when TU_MESH is set.  Only meshShader is claimed: no task
+    * shader, no multiview mesh, no primitive fragment shading rate in mesh.
+    */
+   features->meshShader = getenv("TU_MESH") != NULL;
+
    /* VK_EXT_shader_atomic_float */
    features->shaderBufferFloat32Atomics = true;
    features->shaderBufferFloat32AtomicAdd = false;
@@ -1290,6 +1302,51 @@ tu_get_properties(struct tu_physical_device *pdevice,
       props->maxComputeWorkGroupSize[1] =
       props->maxComputeWorkGroupSize[2] =
          MIN2(1024, props->maxComputeWorkGroupInvocations);
+   /* VK_EXT_mesh_shader (advertised only with TU_MESH; see tu_get_features()).
+    *
+    * maxMeshOutputPrimitives is the shader limit that sizes the AQE
+    * per-workgroup record array (tu_mesh_shader_layout +0x38, fed by
+    * OutputPrimitivesEXT; P6-MESH-DECODE.md B4), with maxMeshOutputVertices
+    * (+0x34, OutputVertices) feeding the metadata size budget at 0x97ce98.
+    * 256 for both is also the VK_EXT_mesh_shader required minimum, and every
+    * other value below is that table's minimum: the decode pins no larger
+    * bound, so advertising more would be invention.
+    */
+   props->maxTaskWorkGroupTotalCount = 1 << 22;
+   props->maxTaskWorkGroupCount[0] =
+      props->maxTaskWorkGroupCount[1] =
+      props->maxTaskWorkGroupCount[2] = 65535;
+   props->maxTaskWorkGroupInvocations = 128;
+   props->maxTaskWorkGroupSize[0] =
+      props->maxTaskWorkGroupSize[1] =
+      props->maxTaskWorkGroupSize[2] = 128;
+   props->maxTaskPayloadSize = 16384;
+   props->maxTaskSharedMemorySize = 32768;
+   props->maxTaskPayloadAndSharedMemorySize = 32768;
+   props->maxMeshWorkGroupTotalCount = 1 << 22;
+   props->maxMeshWorkGroupCount[0] =
+      props->maxMeshWorkGroupCount[1] =
+      props->maxMeshWorkGroupCount[2] = 65535;
+   props->maxMeshWorkGroupInvocations = 128;
+   props->maxMeshWorkGroupSize[0] =
+      props->maxMeshWorkGroupSize[1] =
+      props->maxMeshWorkGroupSize[2] = 128;
+   props->maxMeshSharedMemorySize = 28672;
+   props->maxMeshPayloadAndSharedMemorySize = 28672;
+   props->maxMeshOutputMemorySize = 32768;
+   props->maxMeshPayloadAndOutputMemorySize = 48128;
+   props->maxMeshOutputComponents = 128;
+   props->maxMeshOutputVertices = 256;
+   props->maxMeshOutputPrimitives = 256;
+   props->maxMeshOutputLayers = 8;
+   /* Region E of the AQE buffer is double buffered by view parity, not per
+    * view (P6-MESH-DECODE.md §1), so no more than one view is claimed.
+    */
+   props->maxMeshMultiviewViewCount = 1;
+   props->meshOutputPerVertexGranularity = 1;
+   props->meshOutputPerPrimitiveGranularity = 1;
+   props->maxPreferredTaskWorkGroupInvocations = 128;
+   props->maxPreferredMeshWorkGroupInvocations = 128;
    props->subPixelPrecisionBits = 8;
    props->subTexelPrecisionBits = 8;
    props->mipmapPrecisionBits = 8;
@@ -2928,6 +2985,7 @@ tu_device_destroy_mutexes(struct tu_device *device)
    mtx_destroy(&device->wave_pvtmem_bo.mtx);
    mtx_destroy(&device->vis_stream_mtx);
    mtx_destroy(&device->vis_stream_suballocator_mtx);
+   mtx_destroy(&device->mesh_aqe_mtx);
    mtx_destroy(&device->mutex);
    mtx_destroy(&device->copy_timestamp_cs_pool_mutex);
    mtx_destroy(&device->softfloat_mutex);
@@ -3114,6 +3172,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
    mtx_init(&device->wave_pvtmem_bo.mtx, mtx_plain);
    mtx_init(&device->vis_stream_mtx, mtx_plain);
    mtx_init(&device->vis_stream_suballocator_mtx, mtx_plain);
+   mtx_init(&device->mesh_aqe_mtx, mtx_plain);
    mtx_init(&device->mutex, mtx_plain);
    mtx_init(&device->copy_timestamp_cs_pool_mutex, mtx_plain);
    mtx_init(&device->softfloat_mutex, mtx_plain);
@@ -3603,6 +3662,13 @@ tu_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
 
    if (device->vis_stream_bo)
       tu_bo_finish(device, device->vis_stream_bo);
+
+   /* AQE mesh emulation buffer (P6): 34 MiB, device-lifetime, created lazily by
+    * tu_mesh_draw_begin(). The vendor frees it from tu_DestroyDevice too
+    * (0x98e064 ldr x1,[x19,#0x27d0]).
+    */
+   if (device->mesh_aqe_bo)
+      tu_bo_finish(device, device->mesh_aqe_bo);
 
    if (device->null_accel_struct_bo)
       tu_bo_finish(device, device->null_accel_struct_bo);

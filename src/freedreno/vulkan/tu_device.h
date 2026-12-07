@@ -452,6 +452,13 @@ struct tu_device
    struct tu_bo *vis_stream_bo;
    mtx_t vis_stream_mtx;
 
+   /* VK_EXT_mesh_shader AQE emulation (P6). The vendor keeps this BO pointer at
+    * device+0x27d0 and creates it lazily in tu_mesh_draw_begin(); it is 34 MiB,
+    * always resident, and released with the device, not per draw.
+    */
+   struct tu_bo *mesh_aqe_bo;
+   mtx_t mesh_aqe_mtx;
+
    struct util_dynarray dynamic_rendering_pending;
    VkCommandPool dynamic_rendering_pool;
    uint32_t dynamic_rendering_fence;

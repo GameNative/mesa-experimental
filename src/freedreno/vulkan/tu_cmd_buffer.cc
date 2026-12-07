@@ -7,6 +7,8 @@
  * Copyright © 2015 Intel Corporation
  */
 
+#include <stdlib.h>
+
 #include "tu_cmd_buffer.h"
 
 #include "vk_common_entrypoints.h"
@@ -24,6 +26,7 @@
 #include "tu_event.h"
 #include "tu_image.h"
 #include "tu_knl.h"
+#include "tu_mesh_aqe.h"
 #include "tu_perfetto.h"
 #include "tu_query_pool.h"
 #include "tu_scratch_ram.h"
@@ -9933,6 +9936,213 @@ tu_CmdDrawIndirectByteCountEXT(VkCommandBuffer commandBuffer,
    trace_end_draw(&cmd->rp_trace, cs);
 }
 TU_GENX(tu_CmdDrawIndirectByteCountEXT);
+
+/* ---------------------------------------------------------------------------
+ * VK_EXT_mesh_shader, AQE emulation path (P6)
+ *
+ * Everything below is reached only when TU_MESH is set in the environment,
+ * which is also the only condition under which VK_EXT_mesh_shader is
+ * advertised (see get_device_extensions()/tu_get_features() in tu_device.cc).
+ * Unset, these entry points return immediately and tu_mesh_aqe.cc is dead code.
+ *
+ * What is implemented: the per-view state writes, the Type-7 opcode-0x7a AQE
+ * dispatch packet, the tu_mesh_shader_layout struct and the device-wide
+ * "mesh_aqe_memory" BO the packet addresses -- all decoded instruction by
+ * instruction from libvulkan_freedreno.so (docs/port-rutabaga-v27/P6-MESH-DECODE.md).
+ *
+ * What is not: the mesh pipeline, the NIR lowering that fills the layout, and
+ * the const-file write that publishes the T8/T10/T12 bases to the shader.
+ * The layout is therefore only the subset the decode pins without NIR (the 0x49
+ * sentinel and the two 0xffff tables), and every shader-derived layout field is
+ * zero rather than guessed -- see tu_mesh_layout_init() and
+ * tu_mesh_aqe_dispatch_fill(). A packet emitted here carries a real BO address
+ * and real region offsets, and is still semantically inert because no shader
+ * exists that could consume it.
+ * ------------------------------------------------------------------------- */
+
+/**
+ * Per-view AQE state.
+ *
+ * Recovered verbatim from tu_emit_mesh_view_state<(chip)8> at 0x97ca84: four
+ * CP type-4 register writes.  The registers 0xab78/0xab79/0x9b0d/0x90c1 have
+ * no name in adreno_pm4.xml, so they are written by number; the values, the
+ * order and the gating are the vendor .so's.
+ *
+ *   reg 0xab78 <- @p draw_index        0x97caf4 (0 in the direct form)
+ *   reg 0xab79 <- @p view_index        0x97cb2c
+ *   reg 0x9b0d <- 1 << @p view_index   0x97cba8
+ *   reg 0x90c1 <- 1 << @p view_index   0x97cc48
+ *
+ * The vendor function skips the last three writes when the view mask is zero
+ * (0x97cb0c `cbz w1`), reproduced by the early return.
+ */
+static void
+tu_emit_mesh_view_state(struct tu_cs *cs, uint32_t view_mask,
+                        uint32_t view_index, uint32_t draw_index)
+{
+   tu_cs_emit_pkt4(cs, 0xab78, 1);
+   tu_cs_emit(cs, draw_index);
+
+   if (view_mask == 0)
+      return;
+
+   tu_cs_emit_pkt4(cs, 0xab79, 1);
+   tu_cs_emit(cs, view_index);
+
+   tu_cs_emit_pkt4(cs, 0x9b0d, 1);
+   tu_cs_emit(cs, 1u << view_index);
+
+   tu_cs_emit_pkt4(cs, 0x90c1, 1);
+   tu_cs_emit(cs, 1u << view_index);
+}
+
+/**
+ * Emit one AQE dispatch packet.
+ *
+ * The packet inputs are split in two: the layout- and BO-derived half comes
+ * from tu_mesh_aqe_dispatch_fill(), the dispatch-specific half (grid counts or
+ * indirect address) from the caller. What remains zero is what the decode does
+ * not establish (P6-MESH-DECODE.md §8, "Open questions" and B3):
+ *
+ *   flags          layout[0x4d..0x54]; the bit packing is undecoded.
+ *   region_size    flags ? 0x1000 : (total >> 1); "total" is undecoded.
+ *   sink_addr      an opaque heap-top address with no counterpart here.
+ *
+ * @p layout is the per-pipeline mesh layout; it is all-zero today because
+ * tu_nir_lower_mesh does not exist in this tree, so both size budgets come out
+ * as zero. @p aqe_bo is the device-wide mesh_aqe_memory buffer from
+ * tu_mesh_draw_begin(); its GPU address is what makes the packet point at real
+ * memory instead of 0. @p indirect_va is used only by the indirect form, whose
+ * p1/p2 carry the three-count buffer's GPU address in place of the grid counts.
+ */
+static void
+tu_emit_mesh_aqe_packet(struct tu_cmd_buffer *cmd,
+                        const struct tu_mesh_shader_layout *layout,
+                        struct tu_bo *aqe_bo, uint32_t grid_x,
+                        uint32_t grid_y, uint32_t grid_z, uint64_t indirect_va,
+                        uint32_t view_parity, bool indirect)
+{
+   struct tu_mesh_aqe_dispatch d;
+
+   memset(&d, 0, sizeof(d));
+
+   tu_mesh_aqe_dispatch_fill(&d, layout, aqe_bo);
+
+   d.indirect_gpuaddr = indirect ? indirect_va : 0;
+   d.grid_x = indirect ? 0 : grid_x;
+   d.grid_y = indirect ? 0 : grid_y;
+   d.grid_z = indirect ? 0 : grid_z;
+   d.view_parity = view_parity & 1;
+
+   tu_emit_mesh_dispatch_packet(&cmd->draw_cs, &d, indirect);
+}
+
+template <chip CHIP>
+VKAPI_ATTR void VKAPI_CALL
+tu_CmdDrawMeshTasksEXT(VkCommandBuffer commandBuffer,
+                       uint32_t groupCountX,
+                       uint32_t groupCountY,
+                       uint32_t groupCountZ)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+
+   if (getenv("TU_MESH") == NULL)
+      return;
+
+   /* The vendor entry point (0x94a0a0) opens with tu_mesh_draw_begin(), which
+    * returns NULL unless a mesh pipeline is bound, and bails out.  No pipeline
+    * in this tree can have a mesh shader, so the loop below is a debug path:
+    * it emits the packet, and no shader exists that could read it.
+    *
+    * tu_mesh_draw_begin() also creates/maps/zeroes the device-wide
+    * mesh_aqe_memory BO if this is the first mesh draw, which is what gives the
+    * packet a real base address instead of 0.
+    *
+    * The iteration reproduces 0x94a0e8-0x94a13c: walk the set bits of the
+    * render pass view mask (bit 0 when there is none), and use the iteration
+    * counter -- not the view index -- as the region-E parity selector.
+    *
+    * NOTE: the vendor reads its mask from cmd->[0x1968]->[0x1fc]; the nearest
+    * equivalent in this tree is cmd->state.vk_mv.view_mask, which is what the
+    * rest of the driver uses for multiview.  They are not proven identical.
+    */
+   struct tu_mesh_draw_state mesh;
+   if (!tu_mesh_draw_begin(cmd->device, &mesh))
+      return;
+
+   /* The vendor reads this back from the compiled mesh shader (tu_compile_shaders
+    * allocates it and tu_nir_lower_mesh fills it).  Until that exists, only the
+    * constants the decode pins without NIR are set, i.e. the 0x49 sentinel and
+    * the two 0xffff tables; every shader-derived field stays zero.
+    */
+   struct tu_mesh_shader_layout layout;
+   tu_mesh_layout_init(&layout);
+
+   const uint32_t view_mask = cmd->state.vk_mv.view_mask;
+   unsigned views = MAX2(view_mask, 1u);
+
+   for (unsigned iteration = 0; views; iteration++) {
+      const int view = u_bit_scan(&views);
+
+      tu_emit_mesh_view_state(&cmd->draw_cs, view_mask, view, 0);
+      tu_emit_mesh_aqe_packet(cmd, &layout, mesh.aqe_bo, groupCountX,
+                              groupCountY, groupCountZ, 0, iteration, false);
+   }
+
+   tu_mesh_draw_end(&mesh);
+}
+TU_GENX(tu_CmdDrawMeshTasksEXT);
+
+template <chip CHIP>
+VKAPI_ATTR void VKAPI_CALL
+tu_CmdDrawMeshTasksIndirectEXT(VkCommandBuffer commandBuffer,
+                               VkBuffer _buffer,
+                               VkDeviceSize offset,
+                               uint32_t drawCount,
+                               uint32_t stride)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(tu_buffer, buf, _buffer);
+
+   if (getenv("TU_MESH") == NULL || drawCount == 0)
+      return;
+
+   /* 0x94a180: one packet per (draw, view).  A draw's three counts live
+    * `draw * stride` bytes into the buffer, and the packet carries that address
+    * with zero grid counts (0x94a234-0x94a240).
+    */
+   struct tu_mesh_draw_state mesh;
+   if (!tu_mesh_draw_begin(cmd->device, &mesh))
+      return;
+
+   struct tu_mesh_shader_layout layout;
+   tu_mesh_layout_init(&layout);
+
+   const uint64_t base = vk_buffer_address(&buf->vk, offset);
+   const uint32_t view_mask = cmd->state.vk_mv.view_mask;
+   /* The vendor parity counter is zeroed once, before the draw loop, so it
+    * keeps counting across draws (0x94a1d8, incremented at 0x94a24c).
+    */
+   unsigned iteration = 0;
+
+   for (uint32_t draw = 0; draw < drawCount; draw++) {
+      const uint64_t addr = base + (uint64_t) draw * stride;
+      unsigned views = MAX2(view_mask, 1u);
+
+      while (views) {
+         const int view = u_bit_scan(&views);
+
+         /* 0x94a218 passes the draw index, not 0, as the third argument. */
+         tu_emit_mesh_view_state(&cmd->draw_cs, view_mask, view, draw);
+         tu_emit_mesh_aqe_packet(cmd, &layout, mesh.aqe_bo, 0, 0, 0, addr,
+                                 iteration, true);
+         iteration++;
+      }
+   }
+
+   tu_mesh_draw_end(&mesh);
+}
+TU_GENX(tu_CmdDrawMeshTasksIndirectEXT);
 
 /* Devices without HW multiview emulate it by replaying every draw once per
  * view, with the view index handed to the VS through a driver param which the
