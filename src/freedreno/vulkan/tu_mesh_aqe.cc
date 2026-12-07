@@ -724,6 +724,13 @@ tu_mesh_draw_end(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
     * the vendor's group id 29, this tree's TU_DRAW_STATE_VB). */
    tu_cs_emit_pkt4(cs, 0x9313, 1);
    tu_cs_emit(cs, 0);
+   /* tu_cs_emit_draw_state() writes only the group descriptor; the caller owns
+    * the CP_SET_DRAW_STATE header.  Emitting the payload without it makes the
+    * CP read the descriptor's first dword as a packet header -- measured as
+    * "CP | Protected mode error | WRITE | addr=0x0ab1f" and a page fault at 0.
+    * One group, so three dwords.
+    */
+   tu_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 3);
    tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VB, cmd->state.vertex_buffers);
 
    state->aqe_bo = NULL;
