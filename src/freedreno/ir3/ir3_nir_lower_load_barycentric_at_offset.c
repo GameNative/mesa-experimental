@@ -79,3 +79,52 @@ ir3_nir_lower_load_barycentric_at_offset(nir_shader *shader)
       shader, ir3_nir_lower_load_barycentric_at_offset_filter,
       ir3_nir_lower_load_barycentric_at_offset_instr, NULL);
 }
+
+/**
+ * load_barycentric_coord_at_offset is the coordinate triple (i, j, 1 - i - j)
+ * at an offset from the pixel center, as opposed to the value interpolated
+ * there.  The coordinates are already in the space interpolation happens in,
+ * so the offset is the derivative walk alone - no perspective correction like
+ * the value variant needs.
+ */
+static nir_def *
+ir3_nir_lower_barycentric_coord_at_offset_instr(nir_builder *b, nir_instr *instr,
+                                               void *data)
+{
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   enum glsl_interp_mode interp_mode = nir_intrinsic_interp_mode(intr);
+
+#define chan(var, c) nir_channel(b, var, c)
+
+   nir_def *off = intr->src[0].ssa;
+   nir_def *bary = nir_load_barycentric_coord_pixel(b, 32, .interp_mode = interp_mode);
+
+   /* Need helper invocations for our ddx/ddys to work. */
+   if (b->shader->info.stage == MESA_SHADER_FRAGMENT)
+      b->shader->info.fs.needs_coarse_quad_helper_invocations = true;
+
+   nir_def *new_bary = bary;
+   new_bary = nir_fmad(b, chan(off, 0), nir_ddx(b, bary), new_bary);
+   new_bary = nir_fmad(b, chan(off, 1), nir_ddy(b, bary), new_bary);
+
+   return new_bary;
+}
+
+static bool
+ir3_nir_lower_barycentric_coord_at_offset_filter(const nir_instr *instr,
+                                                const void *data)
+{
+   return (instr->type == nir_instr_type_intrinsic &&
+           nir_instr_as_intrinsic(instr)->intrinsic ==
+              nir_intrinsic_load_barycentric_coord_at_offset);
+}
+
+bool
+ir3_nir_lower_barycentric_coord_at_offset(nir_shader *shader)
+{
+   assert(shader->info.stage == MESA_SHADER_FRAGMENT);
+
+   return nir_shader_lower_instructions(
+      shader, ir3_nir_lower_barycentric_coord_at_offset_filter,
+      ir3_nir_lower_barycentric_coord_at_offset_instr, NULL);
+}

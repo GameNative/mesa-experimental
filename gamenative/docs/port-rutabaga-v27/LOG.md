@@ -92,3 +92,22 @@ not a missing implementation.
 (shader, load state, 16 bytes of push constants) and a copy command is not supposed to disturb the
 application's binding; and the shader is walked with 4-byte granularity, which assumes the spec's
 alignment rule holds for the title's command buffers.
+
+## 2026-12-06 · P4 barycentric coordinates at an offset · commit `7c3fa6231b1` · build `17e28089…`
+
+**G0 build: pass**, first try.
+
+**G1 symbols: pass.** `ir3_nir_lower_barycentric_coord_at_offset` and its filter are in the ELF,
+matching the reference driver's name.
+
+**What the delta turned out to be.** Upstream already lowers `load_barycentric_at_offset` (the
+two-component *value*) in `ir3_nir_lower_load_barycentric_at_offset.c`, but not
+`load_barycentric_coord_at_offset` (the coordinate triple) — GLSL `interpolateAtOffset` on a
+barycentric input produces the latter, and it reached the backend unlowered. The port is that same
+derivative walk without the perspective correction the value variant needs, because the two-component
+barycentric arrives scaled by 1/w and the coordinate triple does not.
+
+**G3 visual: not run.**
+
+**verdict: open** — a fragment-shader change, so it needs a visual differential, and there is no
+device run behind it.
