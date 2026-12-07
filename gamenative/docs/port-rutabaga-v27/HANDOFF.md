@@ -5,8 +5,8 @@
 ## State
 
 ```
-mesa    /data/workspace/Projects/mesa      branch rutabaga-27.0.0   HEAD 49c3bb391e3
-docs    /data/workspace/Hacking/drivers/Adreno-Tools-Drivers        HEAD a0a9c3f
+mesa    /data/workspace/Projects/mesa      branch rutabaga-27.0.0   HEAD cf1f8663418 (code; the docs commit rides on top)
+docs    in tree: gamenative/docs/port-rutabaga-v27/ (moved from Adreno-Tools-Drivers)
 ```
 
 Eleven P5 commits, all building, nothing advertised, the pass unreferenced (dead-stripped from the
@@ -99,6 +99,248 @@ Everything is behind `TU_MESH`. With it unset, nothing is advertised and no new 
   draw end clears `VPC_UNKNOWN_CNTL` and re-arms the vertex-buffer state (0x97d11c/0x97d1c4);
 - the shader half is the full port: output tables, the four arms, the staging chain, the view_mask
   lane, shared-size growth, and the shared-variable explicit-IO lowering.
+
+## P6 on the device (mesh smoke test, 2026-12-08)
+
+### Why the vendor has this feature at all
+
+The port plan left P6 gated on evidence (O1/O3: is PBZ's failure mesh-adjacent,
+does PBZ ask for the extension) and that question was never answered. Reading
+vkd3d-proton answers a different half of it, and it is not about rendering:
+
+```
+device.c:9147   tier = (meshShader && taskShader) ? TIER_1 : NOT_SUPPORTED
+device.c:9676   max_feature_level = 12_2  requires  MeshShaderTier >= TIER_1
+```
+
+`D3D12_FEATURE_LEVEL_12_2` is *gated on* mesh tier 1, and tier 1 needs **both**
+mesh and task. So a driver cannot honestly advertise 12.2 on vkd3d-proton
+without implementing both — which is why the vendor's binary carries
+`tu_nir_prepare_task`, `tu_nir_lower_task`, `lower_task_intrinsic` (4 748 B) and
+`taskShader`, and not just the mesh half. It is an advertisement requirement,
+not a rendering one.
+
+That also explains the polarity of its switch: `tu_disable_mesh_shader` is a
+driconf option described as "Disable mesh and task shaders for applications
+requiring the ordinary graphics path" — enabled by default, with a per-app way
+out. The point is that 12.2 is on unless a title prefers the old path.
+
+What this does **not** establish is that any title renders with mesh shaders.
+`VKD3D_FEATURE_LEVEL=12_2` alone already fakes the tier
+(`device.c:10008`, inside the `fl_override` block), so a game that only *checks*
+the feature level can be satisfied without a real implementation. Which of the
+two the vendor needed is still open, and it is the difference between P6 being
+compatibility theatre and P6 being load-bearing.
+
+Practical consequence for our tree: without mesh tier, vkd3d reports 12.1 for us
+and 12.2 for the vendor. A UE5 title that branches on feature level will see a
+different device. That is a measurable difference between the two drivers and a
+cheaper experiment than porting the task stage: run one title with
+`VKD3D_FEATURE_LEVEL=12_2` and see whether its behaviour changes.
+
+### Verification status
+
+| piece | state | evidence |
+|---|---|---|
+| extension + feature advertisement | **verified** | `TU_MESH=1` adds `VK_EXT_mesh_shader` and `meshShader=1`; unset, neither appears (179 vs 178 extensions) |
+| mesh pipeline creation | **verified** | `vkCreateGraphicsPipelines` returns `VK_SUCCESS` after the three null-dereference fixes |
+| shader compilation + lowering | **verified** | mesh SPIR-V parses, lowers, compiles; pipeline has a cached mesh layout |
+| draw path state (program, per-view, draw end) | **verified** | submit + `vkDeviceWaitIdle` succeed, `gpufaults` unchanged, with the packet suppressed |
+| AQE dispatch packet | **fails on device** | CP faults at address 0 whenever the grid counts are non-zero |
+| mesh rasterisation | **not reached** | depends on the packet |
+| `TU_MESH` unset ⇒ no behaviour change | **verified** | control run clean, no fault, extension absent |
+
+So P6 is verified as far as the driver's own code goes, and the dispatch is
+where it stops. The remaining work is decode, not verification.
+
+`gamenative/tests/mesh-smoke/` is the only way to exercise P6: no installed title
+can reach a mesh pipeline, because vkd3d-proton requires *both* meshShader and
+taskShader for `D3D12_MESH_SHADER_TIER_1` (`libs/vkd3d/device.c:9147`) and we
+advertise only meshShader, with `VKD3D_SHADER_MODEL=6_0` on top.
+
+First run found three null dereferences in the driver, all from a graphics
+pipeline that has no vertex stage, fixed in `1cfc2809315`:
+
+| site | fault |
+|---|---|
+| `tu6_emit_vpc()` | `last_shader = vs` (NULL) → `->stream_output`, @0x694 |
+| `tu6_patch_control_points()` | `tcs->variant`, no tessellation, @0x28 |
+| `tu6_const_size()` | `shaders[VERTEX]->const_state`, @0x178 |
+
+After that the pipeline is created and the draw is submitted, and the GPU
+reports:
+
+```
+kgsl: GPU PAGE FAULT: addr = 0 ... FAULTING BLOCK: CP (read translation fault)
+gmu:  CP | Protected mode error | WRITE | addr=0x0ab1f
+```
+
+That signature was read as "the AQE packet's zero fields" and it is not — not
+only, at least. Bisected by suppressing one emitted piece at a time behind
+temporary environment gates (`TU_MESH_NO_*`), the fault has **two independent
+sources**, and each one alone reproduces it:
+
+| piece | alone | with the others |
+|---|---|---|
+| `tu6_draw_common` | clean | — |
+| mesh program state (`CP_SET_DRAW_STATE`, group 2) | clean | — |
+| per-view state | clean | — |
+| AQE dispatch packet (opcode `0x7a`) | **faults** | faults |
+| `tu_mesh_draw_end()` | **faulted** | fixed |
+
+`tu_mesh_draw_end()` was the first: it called `tu_cs_emit_draw_state()`, which
+emits only the group descriptor, without first emitting the
+`CP_SET_DRAW_STATE` header that the function's other callers always pair with
+it. The CP then read the descriptor's flag dword as a packet header — hence
+`Protected mode error | WRITE | addr=0x0ab1f` and the page fault at 0. Fixed in
+`4b87c5f801d`: one `tu_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 3)` line.
+
+With that in place the draw path is clean end to end: pipeline, program state,
+per-view state, draw end, submit and `vkDeviceWaitIdle` all succeed and no fault
+is counted (`/sys/class/kgsl/kgsl-3d0/gpufaults` unchanged) as long as the AQE
+packet is not emitted. What is left is exactly one fault source, the packet,
+which is item 2 below. The draw currently renders nothing, which is expected:
+the AQE is what would turn the dispatch into vertices.
+
+Measured, on the Odin 3 (`TU_MESH=1`, `meshsmoke`):
+
+```
+pipeline created                             VK_SUCCESS
+everything but the packet                    waitIdle 0, gpufaults unchanged, image stays clear
+with the packet                              waitIdle VK_ERROR_DEVICE_LOST, gpufaults +1
+control, TU_MESH unset                       extension absent, exit 3, gpufaults unchanged
+```
+
+### The flag word is not layout data (`1cdf11329e6`)
+
+The decode said the packet's flag word (direct p13) is built by OR-ing
+`layout[0x4d..0x54]` in. That is wrong. Those bytes are **six `driQueryOption`
+results**, in order, and the code at 0x97ce54-0x97ce90 only *tests* them:
+
+| layout byte | option | how it is read |
+|---|---|---|
+| `[0x4d]` | `tu_split_indexed_draws` | `driQueryOptionb`, bit 0 |
+| `[0x4e]` | `tu_disable_mesh_shader` | `driQueryOptionb`, bit 0 |
+| `[0x4f]` | `tu_emulate_second_queue` | `driQueryOptionb`, bit 0 |
+| `[0x50]` | `tu_override_graphics_shader_version` | `driQueryOptioni`, bit 0 of the int |
+| `[0x52]` | `tu_emulate_alpha_to_coverage` | `driQueryOptionb`, bit 0 |
+| `[0x53]` | `tu_restrict_subgroup_size_64` | `driQueryOptionb`, bit 0 |
+
+If any is set, `w11` = 1 (0x97ce94) and `region_size` becomes the constant
+`0x1000` (0x97cf38); if all are clear the code jumps to 0x97d078, `w11` becomes
+`layout[0x54] | w19`, and `region_size` is `total >> 1` (0x97cf18). With a
+default configuration every one of those bytes is zero, so **`flags` = 0 is
+correct** and the port was not wrong there.
+
+### The two size budgets were zero (`1cdf11329e6`)
+
+`tu_mesh_output_usage_from_nir()` walked `nir_foreach_variable_in_shader()`,
+but it runs after `nir_lower_io()`, which has already replaced the mesh output
+variables with the 883/885 store intrinsics. It therefore saw **zero**
+variables, and every table entry stayed empty:
+
+```
+vars seen                          0
+nir->info.outputs_written          0x108000001   (POS, PRIMITIVE_INDICES, CLIP_DIST0)
+nir->info.per_primitive_outputs    0x8000000     (PRIMITIVE_INDICES)
+```
+
+so `per_vertex_stride` was 0, and both staging budgets (which multiply it) came
+out zero:
+
+```
+before   pv_stride 0    metadata_size 0        primitive_size 0
+after    pv_stride 32   metadata_size 0xc0000  primitive_size 0
+```
+
+Fixed by seeding the usage from the two `nir->info` masks (one bit per
+varying location) and letting the variable walk refine the component counts when
+it does see a variable. PRIMITIVE_INDICES stays excluded, as in the vendor scan
+at 0x9acf8c.
+
+### What the next decode has to settle
+
+The budgets now say 768 KiB of staging, while the layout's own region chain says
+`region_end = 0` and `staging_limit = 0x100` — because `tu_mesh_layout_fill()`
+derives `region_end` from `nir->info.shared_size`, which is 0 for this shader.
+Two candidate readings, both cheap to test once decoded:
+
+- `region_end` is not `shared_size` but the total staged output size (the vendor
+  reads `shader->[0x16c]` at 0x9ad5e8 and that field is only INFERRED here);
+- the `<< 13` in the budget formula is a unit conversion, so 0xc0000 is not
+  768 KiB of BO but 768 KiB of something else.
+
+Until one of those is settled the packet still faults, and `sink_addr` cannot be
+pinned either: it is `heap_top - primitive_size` in the vendor, and with
+`primitive_size` non-zero the value depends on which of those readings is right.
+
+### The packet executes; what is missing is outside it
+
+Bisecting the payload by dword (empty tail, then one field group at a time,
+then cumulative) gives a cleaner answer than any single-field guess:
+
+| packet | grid | tail | result |
+|---|---|---|---|
+| selector only | 0,0,0 | empty | clean |
+| any | **1,1,1** | empty | **fault at address 0** |
+| any | 1,1,1 | any cumulative subset of the tail | **fault at address 0** |
+| full | 1,1,1 | full | **fault at address 0** |
+
+So the packet *is* executed as soon as the grid counts are non-zero — the CP
+starts workgroups — and it dereferences address 0 no matter which of the
+packet's own fields we populate. Adding `sink_addr` candidates, `flags = 1` with
+`region_size = 0x1000`, or the vendor's own region arithmetic changes nothing.
+
+That rules the packet payload out as the whole story. What the dispatch lacks is
+**command-stream state the vendor emits elsewhere**: the prebuilt mesh program
+state at `pipeline+0x2b0` (open item 4 of `P6-DRAW-BEGIN.md`), which this tree
+replaces with a compute-compiled variant, plus whatever the vendor's AQE needs
+that a compute launch does not. With grid zero the CP never starts a workgroup
+and the missing state is never touched, which is why that case is clean.
+
+`TU_MESH=1` therefore reaches the GPU and faults; it does not render. Nothing
+below changes that, and no further device run can, until that program state is
+decoded.
+
+### The packet's fields, bracketed
+
+`sink_addr` is the only one of the three that can be given a candidate value
+from inside this tree, so it was tried at three offsets and each still faults
+(`gpufaults` +1, `vkDeviceWaitIdle` → `VK_ERROR_DEVICE_LOST`):
+
+| `sink_addr` | result |
+|---|---|
+| 0 (as shipped) | faults |
+| `bo + primitive_region_base` | faults |
+| `bo + staging_limit` | faults |
+| `bo + TU_MESH_AQE_BO_SIZE` | faults |
+
+Repeated after the budget fix, so the budgets were not the reason: `sink_addr`
+at 0, `bo`, `bo + primitive_region_base` and `bo + staging_limit` all still
+fault (`gpufaults` +1 each). So `sink_addr` is not the only load-bearing field,
+and no further device run can say anything until the packet is decoded properly.
+The candidates were removed and the code carries the result as a comment, so
+nobody repeats them.
+
+One thing the zero budgets did hide: with `metadata_size` = 0, `sink - w9` was
+0 and harmless; with the budgets filled it becomes `0 - 0xc0000` = `0xfff40000`,
+a wrapped address emitted twice in the packet. That is a second reason the two
+fields cannot be read independently.
+
+Two decodes are outstanding, in this order:
+
+1. **`flags`** (`0x97ce54`-`0x97ce90`). The vendor ORs five layout bytes
+   (`layout[0x4d]`, `[0x4e]`, `[0x4f]`, `[0x50]`, `[0x52]`, `[0x53]`) into it
+   and branches on each bit; the branch taken changes `region_size`
+   (`0x97cf18`: `flags ? 0x1000 : total >> 1`) and the size clamp. Reading the
+   five bytes' writers in the layout fill is the way in, and the layout is
+   partially decoded already (`tu_mesh_layout_fill_regions`).
+2. **`sink_addr`'s heap.** `cmd[0x1798] → +0x1a80 → +0x1c10` is a device-global
+   heap in the vendor; identifying what that heap holds is what makes the
+   address derivable instead of bracketed.
+
+Both are reverse-engineering tasks on `Turnip-Rutabaga-v3`, not driver changes,
+and neither can be shortcut by another smoke run.
 
 ## What the device is expected to settle
 

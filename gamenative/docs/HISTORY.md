@@ -24,3 +24,21 @@ there, and `HANDOFF.md`, `HISTORY.md` and the state notes arrive with the last.
 | `c9939dd2fd6` `b236a7ac948` `d12f40edd12` `5125ae38162` `e677215d4bc` `cd67d157ce6` `f6564ea1131` `6cc0c83df24` `94e024611a5` | `446a25da1e0` | tu: mesh output tables, region chain and tu_nir_prepare_mesh |
 | `5475ebb4875` `aa377cbfd13` `dc541e1394a` `c12301bb8bd` | `97525f68583` | tu: accept a mesh pipeline, bind its program, and emit the draw state |
 | `fc2efd5abfc` `069613d245b` `d912511d5de` | this commit | tu/kgsl: three fixes from the device, and native timelines opt-in |
+
+## Second fold: the P6 device fixes
+
+The eleven commits after the first fold were themselves folded, into five, when
+the P6 device work was grouped by subject: the test harness, three separate
+driver defects, and the record. The table above still resolves pre-squash
+hashes; this one resolves the first fold's P6-fix commits to the second.
+
+| first fold | now | commit |
+|---|---|---|
+| `1cfc2809315` | `34a9d8def24` | gamenative/tests: a mesh smoke test that drives the driver directly |
+| `1cfc2809315` (src half) | `174cd582c14` | tu: survive a graphics pipeline that has no vertex stage |
+| `4b87c5f801d` | `e83eb918e2b` | tu: give the mesh draw-end VB re-arm its packet header |
+| `1cdf11329e6` `a005d632dd6` (src half) | `cf1f8663418` | tu: read the mesh output usage from the masks, not from variables |
+| `6daf2b146af` `a83cf2d6247` `a005d632dd6` `479e665fb3c` `7439c24c4e7` `8015a1c995e` `3eceb8068a4` `f6320fba7f2` | this commit | gamenative/docs: what the first device sessions of P6 established |
+
+The tree is byte-identical to the pre-fold tip (`f6320fba7f2`), and each of the
+five builds with zero warnings.
