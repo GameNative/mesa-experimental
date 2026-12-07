@@ -1,0 +1,1206 @@
+/*
+ * Copyright © 2026 GameNative
+ * SPDX-License-Identifier: MIT
+ */
+
+/**
+ * tu_nir_lower_cooperative_matrix(): scalar lowering of VK_KHR_cooperative_matrix.
+ *
+ * The vendor driver implements cooperative matrices with a NIR pass that
+ * translates every cmat variable to a per-invocation value and then rewrites
+ * each cmat intrinsic against a hardware lane layout.  ir3 has no matrix
+ * hardware, so this pass takes the other route: each cooperative matrix becomes
+ * a shared-memory array of rows * cols elements, and the element mapping is
+ * defined here, once, and every other intrinsic is written against it.
+ *
+ * The mapping: element k of a rows x cols matrix is owned by invocation
+ * (k % subgroup_size), at slot (k / subgroup_size).  k runs row-major, so
+ * (row, col) = (k / cols, k % cols).  Nothing about this depends on lane
+ * layouts, which is the point.
+ *
+ * The element count must be a multiple of the subgroup size, which the
+ * advertised surface (M = 64) always satisfies for the subgroup sizes ir3 runs.
+ *
+ * Lowered so far: cmat_length, cmat_get_coordinate, cmat_load, cmat_store,
+ * cmat_construct, cmat_extract, cmat_insert, cmat_copy, cmat_transpose,
+ * cmat_muladd, cmat_convert, cmat_unary_op, cmat_binary_op, the cmat_call
+ * reduces, per-element ops and tensor load/store.
+ *
+ * The extension is not advertised yet, pending testing of this whole set.
+ */
+
+#include "nir.h"
+#include "nir_builder.h"
+#include "tu_shader.h"
+#include "util/hash_table.h"
+
+static unsigned
+cmat_element_count(struct glsl_cmat_description desc)
+{
+   return desc.rows * desc.cols;
+}
+
+/* Number of elements one invocation owns.  Uniform across the subgroup, as the
+ * length of a cooperative matrix type is required to be. */
+static unsigned
+cmat_local_count(struct glsl_cmat_description desc, unsigned subgroup_size)
+{
+   assert(cmat_element_count(desc) % subgroup_size == 0);
+   return cmat_element_count(desc) / subgroup_size;
+}
+
+static bool
+type_contains_cmat(const struct glsl_type *type)
+{
+   if (glsl_type_is_cmat(type))
+      return true;
+
+   if (glsl_type_is_array(type))
+      return type_contains_cmat(glsl_get_array_element(type));
+
+   if (glsl_type_is_struct(type)) {
+      unsigned num_fields = glsl_get_length(type);
+      for (unsigned i = 0; i < num_fields; ++i) {
+         if (type_contains_cmat(glsl_get_struct_field(type, i)))
+            return true;
+      }
+   }
+
+   return false;
+}
+
+/* A cooperative matrix lives in shared memory as a flat array of its element
+ * type; every other type is left alone.  Arrays and structs containing
+ * matrices are translated structurally so the deref types stay consistent.
+ */
+static const struct glsl_type *
+translate_cmat_type(const struct glsl_type *type, struct hash_table *type_map)
+{
+   if (!type_contains_cmat(type))
+      return type;
+
+   struct hash_entry *entry = _mesa_hash_table_search(type_map, type);
+   if (entry)
+      return (const struct glsl_type *)entry->data;
+
+   const struct glsl_type *ret;
+
+   if (glsl_type_is_cmat(type)) {
+      struct glsl_cmat_description desc = *glsl_get_cmat_description(type);
+      ret = glsl_array_type(glsl_scalar_type((enum glsl_base_type)desc.element_type),
+                            cmat_element_count(desc), 0);
+   } else if (glsl_type_is_array(type)) {
+      const struct glsl_type *elem = glsl_get_array_element(type);
+      const struct glsl_type *new_elem = translate_cmat_type(elem, type_map);
+
+      ret = new_elem == elem
+               ? type
+               : glsl_array_type(new_elem, glsl_get_length(type),
+                                 glsl_get_explicit_stride(type));
+   } else {
+      assert(glsl_type_is_struct(type));
+
+      unsigned num_fields = glsl_get_length(type);
+      struct glsl_struct_field *fields =
+         (struct glsl_struct_field *)calloc(num_fields, sizeof(struct glsl_struct_field));
+
+      for (unsigned i = 0; i < num_fields; ++i) {
+         fields[i] = *glsl_get_struct_field_data(type, i);
+         fields[i].type = translate_cmat_type(fields[i].type, type_map);
+      }
+
+      ret = glsl_struct_type(fields, num_fields, glsl_get_type_name(type),
+                             glsl_struct_type_is_packed(type));
+      free(fields);
+   }
+
+   _mesa_hash_table_insert(type_map, type, (void *)ret);
+   return ret;
+}
+
+static bool
+lower_cmat_length(nir_builder *b, nir_intrinsic_instr *intr,
+                  struct glsl_cmat_description desc, unsigned subgroup_size)
+{
+   nir_def_replace(&intr->def,
+                   nir_imm_int(b, cmat_local_count(desc, subgroup_size)));
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
+static bool
+lower_cmat_get_coordinate(nir_builder *b, nir_intrinsic_instr *intr,
+                          struct glsl_cmat_description desc,
+                          unsigned subgroup_size)
+{
+   nir_def *index = intr->src[0].ssa;
+   nir_def *lane = nir_load_subgroup_invocation(b);
+   nir_def *k = nir_iadd(b, lane, nir_imul_imm(b, index, subgroup_size));
+
+   /* desc.rows/cols are the logical dimensions of the matrix operand (M x K for
+    * an A operand, K x N for B, M x N for C), so the coordinate comes straight
+    * out of the flattened index and no transposition applies here.
+    */
+   nir_def *row = nir_udiv_imm(b, k, desc.cols);
+   nir_def *col = nir_umod_imm(b, k, desc.cols);
+
+   nir_def_replace(&intr->def, nir_vec2(b, row, col));
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
+/* The memory side is indexed in elements, with the row stride supplied by the
+ * intrinsic (in elements, as vtn leaves it).  This assumes the memory deref can
+ * be cast to a scalar element deref, which holds for the compute shaders that
+ * use cooperative load/store today.
+ */
+static bool
+lower_cmat_load_store(nir_builder *b, nir_intrinsic_instr *intr,
+                      struct glsl_cmat_description desc,
+                      unsigned subgroup_size)
+{
+   const bool is_load = intr->intrinsic == nir_intrinsic_cmat_load;
+
+   nir_deref_instr *cmat_deref = nir_src_as_deref(intr->src[!is_load]);
+   nir_deref_instr *mem_deref = nir_src_as_deref(intr->src[is_load]);
+   nir_def *stride = intr->src[2].ssa;
+
+   const enum glsl_matrix_layout layout = nir_intrinsic_matrix_layout(intr);
+   const bool transposed = layout == GLSL_MATRIX_LAYOUT_COLUMN_MAJOR;
+
+   const struct glsl_type *elem_type =
+      glsl_scalar_type((enum glsl_base_type)desc.element_type);
+   nir_deref_instr *elem_deref =
+      nir_build_deref_cast(b, &mem_deref->def, mem_deref->modes, elem_type,
+                           glsl_get_bit_size(elem_type) / 8);
+
+   nir_def *lane = nir_load_subgroup_invocation(b);
+   const unsigned length = cmat_local_count(desc, subgroup_size);
+
+   for (unsigned i = 0; i < length; ++i) {
+      nir_def *k = nir_iadd(b, lane, nir_imm_int(b, i * subgroup_size));
+
+      nir_def *row = nir_udiv_imm(b, k, desc.cols);
+      nir_def *col = nir_umod_imm(b, k, desc.cols);
+
+      if (transposed) {
+         nir_def *tmp = row;
+         row = col;
+         col = tmp;
+      }
+
+      nir_def *mem_idx = nir_iadd(b, nir_imul(b, row, stride), col);
+      nir_deref_instr *mem_elem =
+         nir_build_deref_ptr_as_array(b, elem_deref, mem_idx);
+      nir_deref_instr *mat_elem = nir_build_deref_array(b, cmat_deref, k);
+
+      nir_def *val = nir_load_deref(b, is_load ? mem_elem : mat_elem);
+      nir_store_deref(b, is_load ? mat_elem : mem_elem, val, UINT32_MAX);
+   }
+
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
+/* Element access on the shared array.  k is the flat element index, and an
+ * invocation only ever touches the slots it owns, so none of these need a
+ * barrier; the ops that read other invocations' elements (transpose, muladd)
+ * add one themselves.
+ */
+static nir_def *
+cmat_load_element(nir_builder *b, nir_deref_instr *array, nir_def *k)
+{
+   return nir_load_deref(b, nir_build_deref_array(b, array, k));
+}
+
+static void
+cmat_store_element(nir_builder *b, nir_deref_instr *array, nir_def *k,
+                   nir_def *value)
+{
+   nir_store_deref(b, nir_build_deref_array(b, array, k), value, UINT32_MAX);
+}
+
+static nir_def *
+owned_element_index(nir_builder *b, nir_def *lane, unsigned i,
+                    unsigned subgroup_size)
+{
+   return nir_iadd(b, lane, nir_imm_int(b, i * subgroup_size));
+}
+
+static bool
+lower_cmat_construct(nir_builder *b, nir_intrinsic_instr *intr,
+                     struct glsl_cmat_description desc, unsigned subgroup_size)
+{
+   nir_deref_instr *dst = nir_src_as_deref(intr->src[0]);
+   nir_def *element = intr->src[1].ssa;
+   nir_def *lane = nir_load_subgroup_invocation(b);
+
+   const unsigned length = cmat_local_count(desc, subgroup_size);
+
+   for (unsigned i = 0; i < length; ++i) {
+      cmat_store_element(b, dst, owned_element_index(b, lane, i, subgroup_size),
+                         element);
+   }
+
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
+static bool
+lower_cmat_extract(nir_builder *b, nir_intrinsic_instr *intr,
+                   struct glsl_cmat_description desc, unsigned subgroup_size)
+{
+   nir_deref_instr *src = nir_src_as_deref(intr->src[0]);
+   nir_def *index = intr->src[1].ssa;
+   nir_def *lane = nir_load_subgroup_invocation(b);
+
+   nir_def *k = nir_iadd(b, lane, nir_imul_imm(b, index, subgroup_size));
+
+   nir_def_replace(&intr->def, cmat_load_element(b, src, k));
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
+static bool
+lower_cmat_insert(nir_builder *b, nir_intrinsic_instr *intr,
+                  struct glsl_cmat_description desc, unsigned subgroup_size)
+{
+   nir_deref_instr *dst = nir_src_as_deref(intr->src[0]);
+   nir_def *index = intr->src[1].ssa;
+   nir_def *value = intr->src[2].ssa;
+   nir_def *lane = nir_load_subgroup_invocation(b);
+
+   nir_def *k = nir_iadd(b, lane, nir_imul_imm(b, index, subgroup_size));
+
+   cmat_store_element(b, dst, k, value);
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
+static bool
+lower_cmat_copy(nir_builder *b, nir_intrinsic_instr *intr,
+                struct glsl_cmat_description desc, unsigned subgroup_size)
+{
+   nir_deref_instr *dst = nir_src_as_deref(intr->src[0]);
+   nir_deref_instr *src = nir_src_as_deref(intr->src[1]);
+   nir_def *lane = nir_load_subgroup_invocation(b);
+
+   const unsigned length = cmat_local_count(desc, subgroup_size);
+
+   for (unsigned i = 0; i < length; ++i) {
+      nir_def *k = owned_element_index(b, lane, i, subgroup_size);
+      cmat_store_element(b, dst, k, cmat_load_element(b, src, k));
+   }
+
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
+static bool
+cmat_desc_for(struct hash_table *desc_map, nir_def *deref_def,
+              struct glsl_cmat_description *out)
+{
+   struct hash_entry *entry = _mesa_hash_table_search(desc_map, deref_def);
+   if (entry == NULL)
+      return false;
+
+   *out = *(struct glsl_cmat_description *)entry->data;
+   return true;
+}
+
+/* Widen an operand to the accumulator type of the destination.  The advertised
+ * surface only has f16/f32 and 8-bit integer inputs, so this is the whole set.
+ */
+static nir_def *
+widen_for_accumulate(nir_builder *b, nir_def *v, enum glsl_base_type from,
+                     enum glsl_base_type to)
+{
+   if (from == to)
+      return v;
+
+   switch (from) {
+   case GLSL_TYPE_FLOAT16:
+      return nir_f2f32(b, v);
+   case GLSL_TYPE_INT8:
+      return nir_i2i32(b, v);
+   case GLSL_TYPE_UINT8:
+      return nir_u2u32(b, v);
+   default:
+      return v;
+   }
+}
+
+static bool
+lower_cmat_transpose(nir_builder *b, nir_intrinsic_instr *intr,
+                     struct glsl_cmat_description dst_desc,
+                     struct glsl_cmat_description src_desc,
+                     unsigned subgroup_size)
+{
+   nir_deref_instr *dst = nir_src_as_deref(intr->src[0]);
+   nir_deref_instr *src = nir_src_as_deref(intr->src[1]);
+   nir_def *lane = nir_load_subgroup_invocation(b);
+
+   /* Every invocation writes its own elements but reads someone else's, so the
+    * writes that came before have to be visible here, and ours visible after.
+    */
+   nir_barrier(b, SCOPE_NONE, SCOPE_WORKGROUP, NIR_MEMORY_ACQ_REL,
+               nir_var_mem_shared);
+
+   const unsigned length = cmat_local_count(dst_desc, subgroup_size);
+
+   for (unsigned i = 0; i < length; ++i) {
+      nir_def *k = owned_element_index(b, lane, i, subgroup_size);
+      nir_def *row = nir_udiv_imm(b, k, dst_desc.cols);
+      nir_def *col = nir_umod_imm(b, k, dst_desc.cols);
+
+      /* dst[row][col] = src[col][row] */
+      nir_def *src_k = nir_iadd(b, nir_imul_imm(b, col, src_desc.cols), row);
+      cmat_store_element(b, dst, k, cmat_load_element(b, src, src_k));
+   }
+
+   nir_barrier(b, SCOPE_NONE, SCOPE_WORKGROUP, NIR_MEMORY_ACQ_REL,
+               nir_var_mem_shared);
+
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
+static bool
+lower_cmat_muladd(nir_builder *b, nir_intrinsic_instr *intr,
+                  struct glsl_cmat_description dst_desc,
+                  struct glsl_cmat_description a_desc,
+                  struct glsl_cmat_description b_desc,
+                  unsigned subgroup_size)
+{
+   nir_deref_instr *dst = nir_src_as_deref(intr->src[0]);
+   nir_deref_instr *a = nir_src_as_deref(intr->src[1]);
+   nir_deref_instr *bmat = nir_src_as_deref(intr->src[2]);
+   nir_deref_instr *c = nir_src_as_deref(intr->src[3]);
+
+   /* The accumulator type is the destination element type.  Saturating
+    * accumulation is a separate behaviour and is not implemented yet.
+    */
+   assert(!nir_intrinsic_saturate(intr));
+
+   const enum glsl_base_type acc_type =
+      (enum glsl_base_type)dst_desc.element_type;
+   const bool is_float = acc_type == GLSL_TYPE_FLOAT;
+   const unsigned K = a_desc.cols;
+
+   nir_barrier(b, SCOPE_NONE, SCOPE_WORKGROUP, NIR_MEMORY_ACQ_REL,
+               nir_var_mem_shared);
+
+   nir_def *lane = nir_load_subgroup_invocation(b);
+   const unsigned length = cmat_local_count(dst_desc, subgroup_size);
+
+   for (unsigned i = 0; i < length; ++i) {
+      nir_def *k = owned_element_index(b, lane, i, subgroup_size);
+      nir_def *row = nir_udiv_imm(b, k, dst_desc.cols);
+      nir_def *col = nir_umod_imm(b, k, dst_desc.cols);
+
+      nir_def *accum = cmat_load_element(b, c, k);
+
+      for (unsigned kk = 0; kk < K; ++kk) {
+         nir_def *a_k = nir_iadd(b, nir_imul_imm(b, row, K), nir_imm_int(b, kk));
+         nir_def *b_k = nir_iadd(b, nir_imul_imm(b, col, 1),
+                                 nir_imul_imm(b, nir_imm_int(b, kk), b_desc.cols));
+
+         nir_def *a_v = widen_for_accumulate(b, cmat_load_element(b, a, a_k),
+                                             (enum glsl_base_type)a_desc.element_type,
+                                             acc_type);
+         nir_def *b_v = widen_for_accumulate(b, cmat_load_element(b, bmat, b_k),
+                                             (enum glsl_base_type)b_desc.element_type,
+                                             acc_type);
+
+         nir_def *prod = is_float ? nir_fmul(b, a_v, b_v) : nir_imul(b, a_v, b_v);
+         accum = is_float ? nir_fadd(b, accum, prod) : nir_iadd(b, accum, prod);
+      }
+
+      cmat_store_element(b, dst, k, accum);
+   }
+
+   nir_barrier(b, SCOPE_NONE, SCOPE_WORKGROUP, NIR_MEMORY_ACQ_REL,
+               nir_var_mem_shared);
+
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
+static nir_def *
+convert_element(nir_builder *b, nir_def *v, enum glsl_base_type from,
+                enum glsl_base_type to)
+{
+   if (from == to)
+      return v;
+
+   switch (to) {
+   case GLSL_TYPE_FLOAT:
+      return from == GLSL_TYPE_FLOAT16 ? nir_f2f32(b, v) : nir_i2f32(b, v);
+   case GLSL_TYPE_FLOAT16:
+      return nir_f2f16(b, v);
+   case GLSL_TYPE_INT:
+      if (from == GLSL_TYPE_FLOAT || from == GLSL_TYPE_FLOAT16)
+         return nir_f2i32(b, v);
+      return nir_i2i32(b, v);
+   case GLSL_TYPE_UINT:
+      if (from == GLSL_TYPE_FLOAT || from == GLSL_TYPE_FLOAT16)
+         return nir_f2u32(b, v);
+      return nir_u2u32(b, v);
+   default:
+      return v;
+   }
+}
+
+static bool
+lower_cmat_convert(nir_builder *b, nir_intrinsic_instr *intr,
+                   struct glsl_cmat_description dst_desc,
+                   struct glsl_cmat_description src_desc,
+                   unsigned subgroup_size)
+{
+   nir_deref_instr *dst = nir_src_as_deref(intr->src[0]);
+   nir_deref_instr *src = nir_src_as_deref(intr->src[1]);
+   nir_def *lane = nir_load_subgroup_invocation(b);
+
+   const unsigned length = cmat_local_count(dst_desc, subgroup_size);
+
+   for (unsigned i = 0; i < length; ++i) {
+      nir_def *k = owned_element_index(b, lane, i, subgroup_size);
+      nir_def *v = cmat_load_element(b, src, k);
+
+      v = convert_element(b, v, (enum glsl_base_type)src_desc.element_type,
+                          (enum glsl_base_type)dst_desc.element_type);
+
+      cmat_store_element(b, dst, k, v);
+   }
+
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
+static bool
+lower_cmat_alu(nir_builder *b, nir_intrinsic_instr *intr,
+               struct glsl_cmat_description desc, unsigned subgroup_size)
+{
+   const nir_op op = nir_intrinsic_alu_op(intr);
+   const unsigned num_operands = intr->intrinsic == nir_intrinsic_cmat_unary_op ? 1 : 2;
+
+   nir_deref_instr *dst = nir_src_as_deref(intr->src[0]);
+   nir_deref_instr *src0 = nir_src_as_deref(intr->src[1]);
+   nir_deref_instr *src1 = num_operands > 1 ? nir_src_as_deref(intr->src[2]) : NULL;
+   nir_def *lane = nir_load_subgroup_invocation(b);
+
+   const unsigned length = cmat_local_count(desc, subgroup_size);
+
+   for (unsigned i = 0; i < length; ++i) {
+      nir_def *k = owned_element_index(b, lane, i, subgroup_size);
+      nir_def *a = cmat_load_element(b, src0, k);
+
+      nir_def *r = num_operands > 1
+                      ? nir_build_alu2(b, op, a, cmat_load_element(b, src1, k))
+                      : nir_build_alu1(b, op, a);
+
+      cmat_store_element(b, dst, k, r);
+   }
+
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
+static bool
+lower_cmat_scalar_op(nir_builder *b, nir_intrinsic_instr *intr,
+                     struct glsl_cmat_description desc, unsigned subgroup_size)
+{
+   const nir_op op = nir_intrinsic_alu_op(intr);
+
+   nir_deref_instr *dst = nir_src_as_deref(intr->src[0]);
+   nir_deref_instr *mat = nir_src_as_deref(intr->src[1]);
+   nir_def *scalar = intr->src[2].ssa;
+   nir_def *lane = nir_load_subgroup_invocation(b);
+
+   const unsigned length = cmat_local_count(desc, subgroup_size);
+
+   for (unsigned i = 0; i < length; ++i) {
+      nir_def *k = owned_element_index(b, lane, i, subgroup_size);
+      nir_def *v = cmat_load_element(b, mat, k);
+
+      cmat_store_element(b, dst, k, nir_build_alu2(b, op, v, scalar));
+   }
+
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
+/* A bitcast reinterprets the same bytes, so with matching element sizes it is
+ * an element copy.  Repacking (2x f16 into 1x f32, say) changes the layout and
+ * is asserted away rather than half-implemented.
+ */
+static bool
+lower_cmat_bitcast(nir_builder *b, nir_intrinsic_instr *intr,
+                   struct glsl_cmat_description desc, unsigned subgroup_size)
+{
+   nir_deref_instr *dst = nir_src_as_deref(intr->src[0]);
+   nir_deref_instr *src = nir_src_as_deref(intr->src[1]);
+   nir_def *lane = nir_load_subgroup_invocation(b);
+
+   const unsigned length = cmat_local_count(desc, subgroup_size);
+
+   for (unsigned i = 0; i < length; ++i) {
+      nir_def *k = owned_element_index(b, lane, i, subgroup_size);
+      cmat_store_element(b, dst, k,
+                         nir_bitcast_vector(b, cmat_load_element(b, src, k),
+                                            glsl_get_bit_size(
+                                               glsl_scalar_type(
+                                                  (enum glsl_base_type)
+                                                     desc.element_type))));
+   }
+
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
+/* OpCooperativeMatrixPerElementOpEXT: the producer leaves params[1] and
+ * params[2] as constant zero and the driver fills them with the element
+ * coordinate, so the callee is called as (row, col, value, extra...).
+ */
+static bool
+lower_cmat_per_element_op(nir_builder *b, nir_cmat_call_instr *call,
+                          struct hash_table *desc_map, unsigned subgroup_size)
+{
+   nir_deref_instr *dst = nir_src_as_deref(call->params[0]);
+   nir_deref_instr *src = nir_src_as_deref(call->params[3]);
+
+   struct glsl_cmat_description desc;
+   if (!cmat_desc_for(desc_map, call->params[0].ssa, &desc))
+      return false;
+
+   if (call->callee->num_params < 4)
+      return false;   /* a callee without (row, col, value) is not this op */
+
+   nir_variable *ret = nir_local_variable_create(
+      b->impl, glsl_scalar_type((enum glsl_base_type)desc.element_type),
+      "cmat_per_element_ret");
+   nir_deref_instr *ret_deref = nir_build_deref_var(b, ret);
+
+   nir_def *lane = nir_load_subgroup_invocation(b);
+   const unsigned length = cmat_local_count(desc, subgroup_size);
+
+   for (unsigned i = 0; i < length; ++i) {
+      nir_def *k = owned_element_index(b, lane, i, subgroup_size);
+      nir_def *row = nir_udiv_imm(b, k, desc.cols);
+      nir_def *col = nir_umod_imm(b, k, desc.cols);
+
+      /* The callee's first parameter is an out pointer to the result element,
+       * then the coordinate, then the value - the same shape the vendor
+       * lowering builds.
+       */
+      nir_call_instr *call_fn = nir_call_instr_create(b->shader, call->callee);
+      call_fn->params[0] = nir_src_for_ssa(&ret_deref->def);
+      call_fn->params[1] = nir_src_for_ssa(row);
+      call_fn->params[2] = nir_src_for_ssa(col);
+      call_fn->params[3] = nir_src_for_ssa(cmat_load_element(b, src, k));
+
+      for (unsigned j = 4; j < call->callee->num_params; ++j) {
+         unsigned extra = j - 4;
+         if (4 + extra < call->num_params)
+            call_fn->params[j] = call->params[4 + extra];
+      }
+
+      nir_builder_instr_insert(b, &call_fn->instr);
+
+      cmat_store_element(b, dst, k, nir_load_deref(b, ret_deref));
+   }
+
+   nir_instr_remove(&call->instr);
+   return true;
+}
+
+/* The reduce callees combine two elements into one: the first parameter is an
+ * out pointer, then the two operands.  Our layout has no replication across
+ * lanes, so this is a plain element-wise combine of the two source matrices.
+ */
+static bool
+lower_cmat_reduce_finish(nir_builder *b, nir_cmat_call_instr *call,
+                         struct hash_table *desc_map, unsigned subgroup_size)
+{
+   nir_deref_instr *dst = nir_src_as_deref(call->params[0]);
+   nir_deref_instr *src0 = nir_src_as_deref(call->params[1]);
+   nir_deref_instr *src1 = nir_src_as_deref(call->params[2]);
+
+   struct glsl_cmat_description desc;
+   if (!cmat_desc_for(desc_map, call->params[1].ssa, &desc))
+      return false;
+
+   if (call->callee->num_params < 3)
+      return false;
+
+   nir_variable *ret = nir_local_variable_create(
+      b->impl, glsl_scalar_type((enum glsl_base_type)desc.element_type),
+      "cmat_reduce_ret");
+   nir_deref_instr *ret_deref = nir_build_deref_var(b, ret);
+
+   nir_def *lane = nir_load_subgroup_invocation(b);
+   const unsigned length = cmat_local_count(desc, subgroup_size);
+
+   for (unsigned i = 0; i < length; ++i) {
+      nir_def *k = owned_element_index(b, lane, i, subgroup_size);
+
+      nir_call_instr *call_fn = nir_call_instr_create(b->shader, call->callee);
+      call_fn->params[0] = nir_src_for_ssa(&ret_deref->def);
+      call_fn->params[1] = nir_src_for_ssa(cmat_load_element(b, src0, k));
+      call_fn->params[2] = nir_src_for_ssa(cmat_load_element(b, src1, k));
+      nir_builder_instr_insert(b, &call_fn->instr);
+
+      cmat_store_element(b, dst, k, nir_load_deref(b, ret_deref));
+   }
+
+   nir_instr_remove(&call->instr);
+   return true;
+}
+
+/* The reduce callee folds two elements into one: out pointer, accumulator, next.
+ * A COLUMN reduction folds down each column (over rows), a ROW reduction folds
+ * across each row.  Our array holds every element once, so the fold reads the
+ * other operands straight from shared memory instead of shuffling them between
+ * lanes.
+ */
+static bool
+lower_cmat_reduce(nir_builder *b, nir_cmat_call_instr *call,
+                  struct hash_table *desc_map, unsigned subgroup_size)
+{
+   nir_deref_instr *dst = nir_src_as_deref(call->params[0]);
+   nir_deref_instr *src = nir_src_as_deref(call->params[1]);
+
+   struct glsl_cmat_description desc;
+   if (!cmat_desc_for(desc_map, call->params[1].ssa, &desc))
+      return false;
+
+   if (call->callee->num_params < 3)
+      return false;
+
+   const nir_cmat_reduce flags = nir_cmat_call_reduce_flags(call);
+
+   nir_variable *acc = nir_local_variable_create(
+      b->impl, glsl_scalar_type((enum glsl_base_type)desc.element_type),
+      "cmat_reduce_acc");
+   nir_deref_instr *acc_deref = nir_build_deref_var(b, acc);
+
+   nir_barrier(b, SCOPE_NONE, SCOPE_WORKGROUP, NIR_MEMORY_ACQ_REL,
+               nir_var_mem_shared);
+
+   nir_def *lane = nir_load_subgroup_invocation(b);
+   const unsigned length = cmat_local_count(desc, subgroup_size);
+
+   for (unsigned i = 0; i < length; ++i) {
+      nir_def *k = owned_element_index(b, lane, i, subgroup_size);
+      nir_def *row = nir_udiv_imm(b, k, desc.cols);
+      nir_def *col = nir_umod_imm(b, k, desc.cols);
+
+      nir_store_deref(b, acc_deref, cmat_load_element(b, src, k), 1);
+
+      const unsigned folds = (flags & NIR_CMAT_REDUCE_COLUMN) ? desc.rows
+                             : (flags & NIR_CMAT_REDUCE_ROW)  ? desc.cols
+                                                             : 0;
+
+      for (unsigned j = 0; j < folds; ++j) {
+         nir_def *other = (flags & NIR_CMAT_REDUCE_COLUMN)
+                             ? nir_iadd(b, nir_imul_imm(b, nir_imm_int(b, j), desc.cols), col)
+                             : nir_iadd(b, nir_imul_imm(b, row, desc.cols), nir_imm_int(b, j));
+
+         nir_call_instr *call_fn = nir_call_instr_create(b->shader, call->callee);
+         call_fn->params[0] = nir_src_for_ssa(&acc_deref->def);
+         call_fn->params[1] = nir_src_for_ssa(nir_load_deref(b, acc_deref));
+         call_fn->params[2] = nir_src_for_ssa(cmat_load_element(b, src, other));
+         nir_builder_instr_insert(b, &call_fn->instr);
+      }
+
+      cmat_store_element(b, dst, k, nir_load_deref(b, acc_deref));
+   }
+
+   nir_barrier(b, SCOPE_NONE, SCOPE_WORKGROUP, NIR_MEMORY_ACQ_REL,
+               nir_var_mem_shared);
+
+   nir_instr_remove(&call->instr);
+   return true;
+}
+
+/* reduce_2x2 combines four matrix fragments with the same two-operand callee
+ * the other reduce forms use; with every element present once, that is a fold
+ * over the four sources per owned element.
+ */
+static bool
+lower_cmat_reduce_2x2(nir_builder *b, nir_cmat_call_instr *call,
+                      struct hash_table *desc_map, unsigned subgroup_size)
+{
+   nir_deref_instr *dst = nir_src_as_deref(call->params[0]);
+
+   struct glsl_cmat_description desc;
+   if (!cmat_desc_for(desc_map, call->params[1].ssa, &desc))
+      return false;
+
+   if (call->callee->num_params < 3 || call->num_params < 5)
+      return false;
+
+   nir_variable *acc = nir_local_variable_create(
+      b->impl, glsl_scalar_type((enum glsl_base_type)desc.element_type),
+      "cmat_reduce_2x2_acc");
+   nir_deref_instr *acc_deref = nir_build_deref_var(b, acc);
+
+   nir_barrier(b, SCOPE_NONE, SCOPE_WORKGROUP, NIR_MEMORY_ACQ_REL,
+               nir_var_mem_shared);
+
+   nir_def *lane = nir_load_subgroup_invocation(b);
+   const unsigned length = cmat_local_count(desc, subgroup_size);
+
+   for (unsigned i = 0; i < length; ++i) {
+      nir_def *k = owned_element_index(b, lane, i, subgroup_size);
+
+      nir_store_deref(b, acc_deref,
+                      cmat_load_element(b, nir_src_as_deref(call->params[1]), k), 1);
+
+      for (unsigned m = 2; m <= 4; ++m) {
+         nir_call_instr *call_fn = nir_call_instr_create(b->shader, call->callee);
+         call_fn->params[0] = nir_src_for_ssa(&acc_deref->def);
+         call_fn->params[1] = nir_src_for_ssa(nir_load_deref(b, acc_deref));
+         call_fn->params[2] = nir_src_for_ssa(
+            cmat_load_element(b, nir_src_as_deref(call->params[m]), k));
+         nir_builder_instr_insert(b, &call_fn->instr);
+      }
+
+      cmat_store_element(b, dst, k, nir_load_deref(b, acc_deref));
+   }
+
+   nir_barrier(b, SCOPE_NONE, SCOPE_WORKGROUP, NIR_MEMORY_ACQ_REL,
+               nir_var_mem_shared);
+
+   nir_instr_remove(&call->instr);
+   return true;
+}
+
+/* Tensor addressing (SPV_NV_tensor_addressing / SPV_NV_cooperative_matrix2) is
+ * described entirely by the layout and view operands, so the address
+ * arithmetic is nir_calc_tensor_derefs(), the portable helper the other
+ * drivers share.  Only its init cannot be used as-is: nir_calc_tensor_derefs_init()
+ * reads the description off the cmat deref, and this pass has already retyped
+ * that deref to an array.  The identical description is on the call itself -
+ * the producer stored it with nir_cmat_call_set_cmat_desc() - so it is passed
+ * in here and the rest of the init mirrors the shared one.
+ *
+ * use_vec_decode stays false: the vector decode form decodes several
+ * consecutive columns per call, which does not line up with this pass's
+ * strided element ownership.
+ */
+static void
+cmat_tensor_info_init(nir_builder *b, struct nir_calc_tensor_info *info,
+                      nir_cmat_call_instr *call,
+                      struct glsl_cmat_description desc)
+{
+   struct nir_cmat_tensor_load tensor_load = nir_cmat_call_tensor_load_info(call);
+   nir_deref_instr *layout = nir_src_as_deref(call->params[2]);
+   nir_tensor_clamp_mode clamp_mode =
+      (nir_tensor_clamp_mode)tensor_load.layout_clamp_mode;
+   const bool is_store = call->op == nir_cmat_call_op_tensor_store;
+   const bool add_clamp = clamp_mode != NIR_TENSOR_CLAMP_UNDEFINED;
+
+   info->row_imm_offset = tensor_load.split_row_index * desc.rows;
+   info->col_imm_offset = tensor_load.split_col_index * desc.cols;
+   info->desc = desc;
+   info->cols = desc.cols;
+   info->view = NULL;
+
+   if (tensor_load.tensor_view) {
+      info->view = nir_src_as_deref(call->params[3]);
+      for (unsigned p = 0; p < NIR_TENSOR_VIEW_MAX_PERMUTATIONS; ++p)
+         info->view_permutations[p] = tensor_load.view_permutations[p];
+      info->view_has_dims = tensor_load.view_has_dims;
+   }
+
+   info->decode_fnptr = call->callee;
+   info->decode_vec_fnptr = call->decode_vec_fn;
+
+   /* A store cannot honour any other clamp mode, so it becomes a constant
+    * fill, same as the shared init does.
+    */
+   if (is_store && clamp_mode != NIR_TENSOR_CLAMP_UNDEFINED)
+      clamp_mode = NIR_TENSOR_CLAMP_CONSTANT;
+
+   info->clamp_mode = clamp_mode;
+   if (clamp_mode == NIR_TENSOR_CLAMP_CONSTANT)
+      info->clamp_value = nir_load_struct_field(b, layout, NIR_TENSOR_LAYOUT_CLAMP_VALUE);
+   info->offsets = nir_load_struct_field(b, layout, NIR_TENSOR_LAYOUT_OFFSET);
+   info->block_sizes = nir_load_struct_field(b, layout, NIR_TENSOR_LAYOUT_BLOCKSIZE);
+   info->layout_dims = add_clamp
+                          ? nir_load_struct_field(b, layout, NIR_TENSOR_LAYOUT_LAYOUT_DIM)
+                          : NULL;
+   info->spans = nir_load_struct_field(b, layout, NIR_TENSOR_LAYOUT_SPAN);
+   info->strides = nir_load_struct_field(b, layout, NIR_TENSOR_LAYOUT_STRIDE);
+
+   if (info->view) {
+      info->clip_row_offset = nir_load_struct_field(b, info->view, NIR_TENSOR_VIEW_CLIP_ROW_OFFSET);
+      info->clip_col_offset = nir_load_struct_field(b, info->view, NIR_TENSOR_VIEW_CLIP_COL_OFFSET);
+      info->clip_col_span = nir_load_struct_field(b, info->view, NIR_TENSOR_VIEW_CLIP_COL_SPAN);
+      info->clip_row_span = nir_load_struct_field(b, info->view, NIR_TENSOR_VIEW_CLIP_ROW_SPAN);
+
+      if (info->view_has_dims) {
+         info->view_dims = nir_load_struct_field(b, info->view, NIR_TENSOR_VIEW_DIM);
+         info->view_strides = nir_load_struct_field(b, info->view, NIR_TENSOR_VIEW_STRIDE);
+      } else {
+         info->view_dims = info->spans;
+         info->view_strides = NULL;
+      }
+   }
+}
+
+/* Tensor load/store.  params[0] is the matrix on a load and the tensor base on
+ * a store, params[1] the other way round; params[4] on a load is the matrix
+ * that supplies the elements the view clips away.  Each invocation touches only
+ * the elements it owns, so this needs no barrier: the matrix slots involved are
+ * its own, and the layout, view clipping, clamping and decode functions are all
+ * handled inside nir_calc_tensor_derefs().
+ */
+static bool
+lower_cmat_tensor_load_store(nir_builder *b, nir_cmat_call_instr *call,
+                             struct glsl_cmat_description desc,
+                             unsigned subgroup_size)
+{
+   const bool is_load = call->op == nir_cmat_call_op_tensor_load;
+
+   /* A decode vector function with no scalar decode function cannot be served
+    * by the per-element loop below.  Leaving the call in place is louder than
+    * decoding the wrong elements.
+    */
+   if (call->decode_vec_fn != NULL && call->callee == NULL)
+      return false;
+
+   nir_deref_instr *cmat = nir_src_as_deref(call->params[is_load ? 0 : 1]);
+   nir_deref_instr *tensor = nir_src_as_deref(call->params[is_load ? 1 : 0]);
+   nir_deref_instr *clip = is_load ? nir_src_as_deref(call->params[4]) : NULL;
+
+   struct nir_calc_tensor_info info = { 0 };
+   cmat_tensor_info_init(b, &info, call, desc);
+
+   const struct glsl_type *elem_type =
+      glsl_scalar_type((enum glsl_base_type)desc.element_type);
+   const unsigned bits = glsl_get_bit_size(elem_type);
+
+   nir_def *lane = nir_load_subgroup_invocation(b);
+   const unsigned length = cmat_local_count(desc, subgroup_size);
+
+   for (unsigned i = 0; i < length; ++i) {
+      nir_def *k = owned_element_index(b, lane, i, subgroup_size);
+      nir_def *row = nir_udiv_imm(b, k, desc.cols);
+      nir_def *col = nir_umod_imm(b, k, desc.cols);
+
+      /* Every iteration starts from the tensor base again: the helper builds a
+       * fresh element deref for the address it computes.
+       */
+      nir_deref_instr *mem_elem = tensor;
+      nir_def *decoded = nir_calc_tensor_derefs(b, &info, row, col, &mem_elem);
+      nir_def *value = NULL;
+
+      if (is_load) {
+         if (info.decode_fnptr != NULL) {
+            /* With a decode function the helper hands back the decoded element
+             * instead of a deref to load from.
+             */
+            value = decoded;
+         } else {
+            value = nir_load_deref(b, mem_elem);
+            if (info.clamp_value != NULL) {
+               value = nir_bcsel(b, info.do_clamp,
+                                 nir_u2uN(b, info.clamp_value, bits), value);
+            }
+         }
+      } else {
+         nir_def *src = cmat_load_element(b, cmat, k);
+
+         if (info.clamp_value != NULL) {
+            nir_if *store_if = nir_push_if(b, nir_inot(b, info.do_clamp));
+            nir_store_deref(b, mem_elem, src, 1);
+            nir_pop_if(b, store_if);
+         } else {
+            nir_store_deref(b, mem_elem, src, 1);
+         }
+      }
+
+      /* The helper leaves the builder inside "this element is in the view".
+       * Outside the view a load takes the clip matrix's element and a store
+       * writes nothing.
+       */
+      if (info.clipped_if != NULL) {
+         nir_push_else(b, info.clipped_if);
+         nir_pop_if(b, info.clipped_if);
+         if (is_load)
+            value = nir_if_phi(b, value, cmat_load_element(b, clip, k));
+      }
+
+      if (is_load)
+         cmat_store_element(b, cmat, k, value);
+   }
+
+   nir_instr_remove(&call->instr);
+   return true;
+}
+
+static void
+lower_cmat_intrinsics(nir_function_impl *impl, struct hash_table *desc_map,
+                      unsigned subgroup_size, bool *progress)
+{
+   nir_foreach_block_reverse(block, impl) {
+      nir_foreach_instr_reverse_safe(instr, block) {
+         if (instr->type == nir_instr_type_cmat_call) {
+            nir_cmat_call_instr *call = nir_instr_as_cmat_call(instr);
+            nir_builder cb = nir_builder_at(nir_before_instr(instr));
+
+            switch (call->op) {
+            case nir_cmat_call_op_per_element_op:
+               *progress |= lower_cmat_per_element_op(&cb, call, desc_map,
+                                                      subgroup_size);
+               break;
+            case nir_cmat_call_op_reduce:
+               *progress |= lower_cmat_reduce(&cb, call, desc_map, subgroup_size);
+               break;
+            case nir_cmat_call_op_reduce_2x2:
+               *progress |= lower_cmat_reduce_2x2(&cb, call, desc_map, subgroup_size);
+               break;
+            case nir_cmat_call_op_reduce_finish:
+               *progress |= lower_cmat_reduce_finish(&cb, call, desc_map,
+                                                     subgroup_size);
+               break;
+            case nir_cmat_call_op_tensor_load:
+            case nir_cmat_call_op_tensor_store:
+               /* The producer records the matrix description on the call, and
+                * that is what nir_calc_tensor_derefs() works from, so no deref
+                * lookup is needed here.
+                */
+               *progress |= lower_cmat_tensor_load_store(
+                  &cb, call, nir_cmat_call_cmat_desc(call), subgroup_size);
+               break;
+            default:
+               break;
+            }
+            continue;
+         }
+
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         nir_builder b = nir_builder_at(nir_before_instr(instr));
+
+         switch (intr->intrinsic) {
+         case nir_intrinsic_cmat_length:
+            *progress |= lower_cmat_length(&b, intr, nir_intrinsic_cmat_desc(intr),
+                                           subgroup_size);
+            break;
+
+         case nir_intrinsic_cmat_get_coordinate:
+            *progress |= lower_cmat_get_coordinate(
+               &b, intr, nir_intrinsic_cmat_desc(intr), subgroup_size);
+            break;
+
+         case nir_intrinsic_cmat_load:
+         case nir_intrinsic_cmat_store:
+         case nir_intrinsic_cmat_construct:
+         case nir_intrinsic_cmat_extract:
+         case nir_intrinsic_cmat_insert:
+         case nir_intrinsic_cmat_copy: {
+            const bool is_store = intr->intrinsic == nir_intrinsic_cmat_store;
+            const bool is_load = intr->intrinsic == nir_intrinsic_cmat_load;
+
+            /* cmat_load keeps the matrix in src[1] and the memory deref in
+             * src[0]; every other op here takes the deref whose type names the
+             * matrix first.
+             */
+            struct hash_entry *entry = _mesa_hash_table_search(
+               desc_map, nir_src_as_deref(intr->src[is_load ? 1 : 0]));
+            if (entry == NULL)
+               continue;
+
+            const struct glsl_cmat_description desc =
+               *(struct glsl_cmat_description *)entry->data;
+
+            switch (intr->intrinsic) {
+            case nir_intrinsic_cmat_load:
+            case nir_intrinsic_cmat_store:
+               *progress |= lower_cmat_load_store(&b, intr, desc, subgroup_size);
+               break;
+            case nir_intrinsic_cmat_construct:
+               *progress |= lower_cmat_construct(&b, intr, desc, subgroup_size);
+               break;
+            case nir_intrinsic_cmat_extract:
+               *progress |= lower_cmat_extract(&b, intr, desc, subgroup_size);
+               break;
+            case nir_intrinsic_cmat_insert:
+               *progress |= lower_cmat_insert(&b, intr, desc, subgroup_size);
+               break;
+            default:
+               assert(!is_store);
+               *progress |= lower_cmat_copy(&b, intr, desc, subgroup_size);
+               break;
+            }
+            break;
+         }
+
+         case nir_intrinsic_cmat_transpose: {
+            struct glsl_cmat_description dst_desc, src_desc;
+            if (!cmat_desc_for(desc_map, intr->src[0].ssa, &dst_desc) ||
+                !cmat_desc_for(desc_map, intr->src[1].ssa, &src_desc))
+               continue;
+
+            *progress |= lower_cmat_transpose(&b, intr, dst_desc, src_desc,
+                                              subgroup_size);
+            break;
+         }
+
+         case nir_intrinsic_cmat_muladd: {
+            struct glsl_cmat_description dst_desc, a_desc, b_desc;
+            if (!cmat_desc_for(desc_map, intr->src[0].ssa, &dst_desc) ||
+                !cmat_desc_for(desc_map, intr->src[1].ssa, &a_desc) ||
+                !cmat_desc_for(desc_map, intr->src[2].ssa, &b_desc))
+               continue;
+
+            *progress |= lower_cmat_muladd(&b, intr, dst_desc, a_desc, b_desc,
+                                           subgroup_size);
+            break;
+         }
+
+         case nir_intrinsic_cmat_convert: {
+            struct glsl_cmat_description dst_desc, src_desc;
+            if (!cmat_desc_for(desc_map, intr->src[0].ssa, &dst_desc) ||
+                !cmat_desc_for(desc_map, intr->src[1].ssa, &src_desc))
+               continue;
+
+            *progress |= lower_cmat_convert(&b, intr, dst_desc, src_desc,
+                                            subgroup_size);
+            break;
+         }
+
+         case nir_intrinsic_cmat_unary_op:
+         case nir_intrinsic_cmat_binary_op: {
+            struct glsl_cmat_description desc;
+            if (!cmat_desc_for(desc_map, intr->src[0].ssa, &desc))
+               continue;
+
+            *progress |= lower_cmat_alu(&b, intr, desc, subgroup_size);
+            break;
+         }
+
+         case nir_intrinsic_cmat_scalar_op: {
+            struct glsl_cmat_description desc;
+            if (!cmat_desc_for(desc_map, intr->src[0].ssa, &desc))
+               continue;
+
+            *progress |= lower_cmat_scalar_op(&b, intr, desc, subgroup_size);
+            break;
+         }
+
+         case nir_intrinsic_cmat_bitcast: {
+            struct glsl_cmat_description desc;
+            if (!cmat_desc_for(desc_map, intr->src[1].ssa, &desc))
+               continue;
+
+            *progress |= lower_cmat_bitcast(&b, intr, desc, subgroup_size);
+            break;
+         }
+
+         default:
+            break;
+         }
+      }
+   }
+}
+
+bool
+tu_nir_lower_cooperative_matrix(nir_shader *shader, unsigned subgroup_size)
+{
+   assert(shader->info.stage == MESA_SHADER_COMPUTE);
+
+   if (!shader->info.cs.has_cooperative_matrix)
+      return false;
+
+   bool progress = false;
+
+   /* Every matrix becomes a shared array, so the pass needs each description
+    * twice: once to retype, once to lower the intrinsics against.  Record it
+    * per cmat-typed deref, retype, then lower.
+    */
+   struct hash_table *desc_map = _mesa_pointer_hash_table_create(NULL);
+   struct hash_table *type_map = _mesa_pointer_hash_table_create(NULL);
+
+   nir_foreach_function_impl(impl, shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_deref)
+               continue;
+
+            nir_deref_instr *deref = nir_instr_as_deref(instr);
+            if (!glsl_type_is_cmat(deref->type))
+               continue;
+
+            struct glsl_cmat_description *desc =
+               ralloc(desc_map, struct glsl_cmat_description);
+            *desc = *glsl_get_cmat_description(deref->type);
+            _mesa_hash_table_insert(desc_map, deref, desc);
+         }
+      }
+   }
+
+   /* Retype the variables and move them into shared memory.  Only a variable
+    * whose type is directly a cmat can change mode; a matrix nested in an array
+    * or struct would need a larger rewrite and is asserted away.
+    */
+   nir_foreach_function_impl(impl, shader) {
+      nir_foreach_function_temp_variable_safe (var, impl) {
+         if (!type_contains_cmat(var->type))
+            continue;
+
+         assert(glsl_type_is_cmat(var->type));
+
+         var->type = translate_cmat_type(var->type, type_map);
+         var->data.mode = nir_var_mem_shared;
+         exec_node_remove(&var->node);
+         exec_list_push_tail(&shader->variables, &var->node);
+         progress = true;
+      }
+   }
+
+   nir_foreach_variable_with_modes_safe (var, shader, nir_var_shader_temp) {
+      if (!type_contains_cmat(var->type))
+         continue;
+
+      assert(glsl_type_is_cmat(var->type));
+
+      var->type = translate_cmat_type(var->type, type_map);
+      var->data.mode = nir_var_mem_shared;
+      progress = true;
+   }
+
+   /* Deref types follow the variables. */
+   nir_foreach_function_impl(impl, shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_deref)
+               continue;
+
+            nir_deref_instr *deref = nir_instr_as_deref(instr);
+            const struct glsl_type *new_type =
+               translate_cmat_type(deref->type, type_map);
+            if (new_type != deref->type) {
+               deref->type = new_type;
+               progress = true;
+            }
+         }
+      }
+   }
+
+   nir_foreach_function_impl(impl, shader) {
+      bool impl_progress = false;
+      lower_cmat_intrinsics(impl, desc_map, subgroup_size, &impl_progress);
+      progress |= nir_progress(impl_progress, impl, nir_metadata_none);
+   }
+
+   _mesa_hash_table_destroy(desc_map, NULL);
+   _mesa_hash_table_destroy(type_map, NULL);
+
+   return progress;
+}

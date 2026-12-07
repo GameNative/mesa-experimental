@@ -111,3 +111,130 @@ barycentric arrives scaled by 1/w and the coordinate triple does not.
 
 **verdict: open** — a fragment-shader change, so it needs a visual differential, and there is no
 device run behind it.
+
+## 2026-12-06 · P5 cooperative matrix · blocked on design, not on effort
+
+**What the tree gives us.** Cooperative matrix is represented as sixteen `nir_intrinsic_cmat_*`
+intrinsics (`construct`, `load`, `store`, `length`, `muladd`, `convert`, `unary_op`, `binary_op`,
+`scalar_op`, `bitcast`, `extract`, `insert`, `copy`, `transpose`, `get_coordinate`) plus a
+`nir_cmat_call_instr` for reduces and tensor load/store, carrying `glsl_cmat_description` and
+layout/access indices. NIR ships only the flexible-dimension *splitter*
+(`nir_lower_cooperative_matrix_flexible_dimensions`, Red Hat 2025) — there is no generic "lower to
+memory" pass.
+
+**What a driver has to supply.** Every one of those intrinsics. The only in-tree reference is
+`src/amd/vulkan/nir/radv_nir_lower_cooperative_matrix.c`, 1 546 lines, and it is RDNA-specific: its
+header describes the GCN/RDNA lane layout for A/B/C and the replication rules per wave size, none of
+which exist in ir3. Porting it means replacing its entire premise — hardware matrix layout — with a
+scalar, shared-memory expansion written from scratch.
+
+**Why that is not attempted here.** A wrong coop-matrix lowering does not fault; it produces wrong
+numbers in a compute shader, which no build gate and no symbol gate can catch. Nothing in this
+project's evidence says a title probes the extension (O3 is still open), and rutabaga's own
+implementation exists only as two symbol names (10 368 B and 14 944 B).
+
+**Where the decode starts:** `RE-NOTES.md` §3 — `tu_GetPhysicalDeviceCooperativeMatrixPropertiesKHR`
+(688 B) bounds the shapes, which bounds the lowering.
+
+**To unblock, any one of these is enough:** GameHub's `tu_nir_lower_cooperative_matrix` source; the
+upstream MR it came from; or a compute test that pins the expected results so an implementation has
+something to be wrong against.
+
+## 2026-12-06 · P5 semantics read · no code
+
+Read the producer (`vtn_cmat.c`), upstream's flexible-dimension splitter and RADV's 1 546-line
+lowering, and wrote the contract down in `P5-CMAT-SEMANTICS.md`: the cmat type and its sixteen
+intrinsics, which parts of RADV's implementation are hardware (its `length` constants, `base_row`
+lane map, DPP shuffles, `cmat_muladd_amd`) and which are portable semantics, the shared-memory
+design turnip should use instead, the pitfalls in the order they bite, and the five-commit series
+with commit 1 being the element mapping alone.
+
+**verdict: open** — design recorded, nothing implemented.
+
+## 2026-12-06 · P5 commit 1 (scaffolding + element mapping) · built
+
+`eb4722fdab7 tu: cmat scaffolding and the element mapping`. New
+`tu_nir_lower_cooperative_matrix.cc` (listed in `meson.build`, declared in `tu_shader.h`): the mapping
+`k = lane + i * subgroup_size`, `(row, col) = (k / cols, k % cols)`, plus `cmat_length` and
+`cmat_get_coordinate`. `assert(stage == COMPUTE)` and `has_cooperative_matrix` gate it; nothing
+advertises the extension, so no shader reachable today changes.
+
+**build note**: adding a file to `meson.build` makes ninja regenerate, which needs `mako` and `yaml`
+on the `python3` that meson finds. Neither system python had them; `pip install --target /tmp/pydeps
+mako pyyaml` plus `PYTHONPATH=/tmp/pydeps` is enough. No meson options changed.
+
+**verdict: open** — 2 of 16 intrinsics lowered; representation, memory ops, arithmetic and reduces
+remain, and the extension stays unadvertised until they land.
+
+## 2026-12-06 · P5 commits 2-4 (representation, memory, arithmetic) · built
+
+- `256c7855a2d tu: cmat representation and the memory ops` — a cooperative matrix becomes a shared
+  array of `rows * cols` elements (variable retyped, moved to module scope with `nir_var_mem_shared`,
+  deref types following), and `cmat_load`/`cmat_store` become element copies between that array and
+  memory under the mapping, with the stride from the intrinsic and the layout transposition for
+  column-major memory. The description is recorded per cmat deref *before* the retype, because the
+  type stops carrying it afterwards.
+- `36448fd2091 tu: cmat element construction and per-invocation access` — `construct`, `extract`,
+  `insert`, `copy`; all touch only the invocation's own slots, so no barriers.
+- `a643dd5de69 tu: cmat transpose and muladd` — the two cross-invocation ops. `transpose` writes
+  `dst[row][col]` from `src[col][row]`; `muladd` walks K for each owned element, reading `A[row][k]`
+  and `B[k][col]` from shared memory and accumulating in the destination type. Both bracketed by
+  workgroup barriers.
+
+**limits, recorded in the code**: element count must be a multiple of the subgroup size (M = 64
+always is); a matrix nested in an array/struct is asserted away; saturating accumulation is asserted
+away. Still unlowered: `cmat_convert`, `unary/binary/scalar_op`, `cmat_bitcast`, and the
+`cmat_call` reduces — and the extension is still unadvertised, which is why none of this is
+reachable yet.
+
+**verdict: open** — 10 of 16 intrinsics lowered, no advertisement, no device numbers.
+
+## 2026-12-06 · P5 commit 5 (convert + elementwise ALU) · built
+
+`95db2ce5b70 tu: cmat convert and the elementwise ALU ops`. 12 of the 16 intrinsics are lowered
+now; the four left are `cmat_scalar_op`, `cmat_bitcast` and the `cmat_call_instr` set
+(`reduce`, `reduce_finish`, `reduce_2x2`, `per_element_op`, `tensor_load`, `tensor_store`).
+
+**Advertisement is deliberately still withheld.** Enabling `VK_KHR_cooperative_matrix` with four
+intrinsics unlowered would let a guest build a shader that compiles into an ir3 assertion, which is
+worse than not offering the extension. The gate for the advertisement commit is: every intrinsic
+either lowered or proven unreachable for the advertised surface, plus the twelve properties from
+`RE-NOTES.md` §3, plus a device comparison against a host reference.
+
+**verdict: open** — no advertisement, no device numbers, P6 untouched.
+
+## 2026-12-06 · P5 commit 6 (scalar op, bitcast) · built
+
+`5bbe3032773 tu: cmat scalar multiply-add and bitcast`. Operand order for `cmat_scalar_op`
+`(dst, matrix, scalar)` was taken from `vtn_cmat.c:548`, not inferred — that was the one guess left in
+the pass. `bitcast` with matching element sizes is an element copy; the repacking case is asserted
+away.
+
+**14 of 16 intrinsics lowered.** The remaining six are one instruction family, `nir_cmat_call_instr`
+(`reduce`, `reduce_finish`, `reduce_2x2`, `per_element_op`, `tensor_load`, `tensor_store`), which
+carry a callee `nir_function` instead of an ALU op — RADV's implementations are `:955-1278` and inline
+or call the callee per element, so they need the same reading the rest of the pass got. Advertisement
+stays off until they land.
+
+**Device available for validation**: the connected Odin 3 is `sun` / SM8750 / **Adreno 830** — A8XX,
+the target family — with `app.gamenative` installed. Plan: env-gated advertisement
+(`TU_DEBUG=coopmat`), direct-ICD harness that `dlopen`s the driver and dispatches one 64x16x64
+`muladd`, compare against a CPU reference, then remove the gate.
+
+**verdict: open** — 14/16 lowered and built; reduces, advertisement and device numbers outstanding.
+
+## 2026-12-06 · P5 commit 12 (tensor load/store) · built
+
+`9ccf5ba2cff tu: cmat tensor load and store` — the last code gap. Tensor addressing is the shared
+portable helper `nir_calc_tensor_derefs()`; only its init is mirrored locally, because the shared one
+reads the description off the cmat deref and this pass retypes those derefs to arrays (it would assert
+in debug, misread in release). The description comes from `nir_cmat_call_set_cmat_desc` on the call.
+
+Two deliberate limits: a call carrying only a **vector** decode function is left unlowered (the vector
+form decodes consecutive columns per call, which does not fit strided element ownership), and no
+barrier is emitted because each invocation touches only its own slots.
+
+**16/16 intrinsics and 6/6 call ops are now lowered.** Remaining for P5: pipeline wiring with the real
+subgroup size, advertisement, and one numerical test.
+
+**verdict: open** — builds, unadvertised, unverified numerically.

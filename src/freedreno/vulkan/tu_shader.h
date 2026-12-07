@@ -175,6 +175,9 @@ bool
 tu_nir_lower_ray_queries(nir_shader *nir);
 
 bool
+tu_nir_lower_cooperative_matrix(nir_shader *nir, unsigned subgroup_size);
+
+bool
 tu_nir_lower_demote_samples(nir_shader *nir);
 
 nir_shader *
