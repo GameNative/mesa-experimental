@@ -1583,7 +1583,10 @@ tu_hash_shaders(unsigned char *hash,
    if (layout)
       _mesa_blake3_update(&ctx, layout->blake3, sizeof(layout->blake3));
 
-   for (int i = 0; i < MESA_SHADER_STAGES; ++i) {
+   /* MESA_SHADER_MESH_STAGES: a mesh stage must be part of the pipeline hash,
+    * otherwise two conceptually different mesh pipelines could alias.
+    */
+   for (int i = 0; i < MESA_SHADER_MESH_STAGES; ++i) {
       if (stages[i] || nir[i]) {
          tu_hash_stage(&ctx, pipeline_flags, stages[i], nir[i], &keys[i]);
       }
@@ -1757,13 +1760,18 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
                                     struct tu_pipeline *pipeline)
 {
    VkResult result = VK_SUCCESS;
-   const VkPipelineShaderStageCreateInfo *stage_infos[MESA_SHADER_STAGES] = {
+   /* Indexed by mesa_shader_stage. MESA_SHADER_MESH_STAGES so that a mesh
+    * pipeline's stage (7) has a slot; TASK (6) has one only so that the
+    * refusal below can name it instead of indexing out of bounds.
+    */
+   STATIC_ASSERT(MESA_SHADER_MESH_STAGES == MESA_SHADER_MESH + 1);
+   const VkPipelineShaderStageCreateInfo *stage_infos[MESA_SHADER_MESH_STAGES] = {
       NULL
    };
    VkPipelineCreationFeedback pipeline_feedback = {
       .flags = VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT,
    };
-   VkPipelineCreationFeedback stage_feedbacks[MESA_SHADER_STAGES] = { 0 };
+   VkPipelineCreationFeedback stage_feedbacks[MESA_SHADER_MESH_STAGES] = { 0 };
 
    const bool executable_info =
       builder->create_flags &
@@ -1786,16 +1794,24 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
       mesa_shader_stage stage =
          vk_to_mesa_shader_stage(builder->create_info->pStages[i].stage);
 
-      /* This driver's per-stage arrays are sized MESA_SHADER_STAGES, which
-       * ends at MESA_SHADER_COMPUTE (5): task (6) and mesh (7) are outside it,
-       * so indexing stage_infos[]/keys[]/nir[] with them would write past the
-       * end of all of them.  Refuse at the door for the same reason
-       * tu_compile_shaders() refuses the stage deeper in - ir3 has no mesh/task
-       * stage, no mesh output lowering and no AQE prologue (P6-MESH-DECODE.md
-       * §4/§5/§7) - and keep the refusal a clean, deterministic error rather
-       * than an out-of-bounds stage table.
+      /* The per-stage tables are MESA_SHADER_MESH_STAGES wide, so MESH (7)
+       * has a slot. It is only reachable under the TU_MESH opt-in - the
+       * extension is advertised only then (tu_device.cc) - and a pipeline
+       * with a mesh stage compiles it as a lowered compute program
+       * (tu_compile_shaders). Anything wider than that is still unknown.
        */
-      if (stage >= MESA_SHADER_STAGES)
+      if (stage >= MESA_SHADER_MESH_STAGES)
+         return VK_ERROR_FEATURE_NOT_PRESENT;
+
+      if (stage == MESA_SHADER_MESH && getenv("TU_MESH") == NULL)
+         return VK_ERROR_FEATURE_NOT_PRESENT;
+
+      /* The task stage stays refused: tu_nir_prepare_task() and
+       * lower_task_intrinsic() are not ported, so a task shader has nothing
+       * to lower into and ir3 has no task stage. Refuse here, before
+       * tu_compile_shaders() has to bail out of a half-filled pipeline.
+       */
+      if (stage == MESA_SHADER_TASK)
          return VK_ERROR_FEATURE_NOT_PRESENT;
 
       stage_infos[stage] = &builder->create_info->pStages[i];
@@ -1807,6 +1823,11 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
    struct tu_shader *shaders[ARRAY_SIZE(stage_infos)] = { NULL };
    nir_shader *post_link_nir[ARRAY_SIZE(nir)] = { NULL };
    char *nir_initial_disasm[ARRAY_SIZE(stage_infos)] = { NULL };
+   /* Per-stage lowering results out of tu_compile_shaders(). Only the mesh
+    * slot carries anything today (the AQE layout); it is copied onto the
+    * pipeline below, because the draw path reads it from there.
+    */
+   struct tu_shader_info shader_infos[ARRAY_SIZE(stage_infos)] = { };
    bool cache_hit = false;
 
    struct tu_shader_key keys[ARRAY_SIZE(stage_infos)] = { };
@@ -2055,6 +2076,7 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
                                   executable_info ? nir_initial_disasm : NULL,
                                   pipeline->executables_mem_ctx,
                                   retain_nir ? post_link_nir : NULL,
+                                  shader_infos,
                                   stage_feedbacks);
 
       if (result != VK_SUCCESS)
@@ -2085,11 +2107,26 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
 
 done:
 
+   /* The mesh AQE layout travels with the compiled shader (tu_shader::
+    * mesh_layout, serialized into the shader cache), so it is present on both
+    * the compiled path and a pure shader-cache hit. The draw path only has the
+    * bound pipeline, so keep the copy here. */
+   if (shaders[MESA_SHADER_MESH] && shaders[MESA_SHADER_MESH]->has_mesh_layout) {
+      pipeline->has_mesh_layout = true;
+      pipeline->mesh_layout = shaders[MESA_SHADER_MESH]->mesh_layout;
+   }
+
    /* Create empty shaders which contain the draw states to initialize
     * registers for unused shader stages.
+    *
+    * Not for a mesh pipeline (TU_MESH): its pre-rasterization stage is the
+    * mesh shader, there is no VS/TCS/TES/GS to stand in for, and filling
+    * those slots with the empty graphics shaders would make the program
+    * state emission below treat it as a GS pipeline with no VS.
     */
-   if (builder->state &
-       VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT) {
+   if ((builder->state &
+        VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT) &&
+       !shaders[MESA_SHADER_MESH]) {
       if (!shaders[MESA_SHADER_TESS_CTRL]) {
          shaders[MESA_SHADER_TESS_CTRL] = builder->device->empty_tcs;
          vk_pipeline_cache_object_ref(&shaders[MESA_SHADER_TESS_CTRL]->base);
@@ -2354,8 +2391,17 @@ tu_emit_program_state(struct tu_cs *sub_cs,
    struct tu_device *dev = sub_cs->device;
    struct tu_cs prog_cs;
 
-   const struct ir3_shader_variant *variants[MESA_SHADER_STAGES];
-   struct tu_draw_state draw_states[MESA_SHADER_STAGES];
+   /* MESA_SHADER_MESH_STAGES: a mesh pipeline's compute-compiled mesh variant
+    * is stored at its Vulkan stage index (7). The consumers below
+    * (ir3_trim_constlen, tu6_emit_program_config) only look at 0..5, which is
+    * correct: the mesh program is launched by the AQE packet, not by SP_x
+    * state, so emitting no graphics state for it is intended.
+    */
+   const struct ir3_shader_variant *variants[MESA_SHADER_MESH_STAGES];
+   /* Zeroed: a mesh pipeline has no VS, so draw_states[MESA_SHADER_VERTEX] is
+    * never assigned and prog->vs_state below reads it.
+    */
+   struct tu_draw_state draw_states[MESA_SHADER_MESH_STAGES] = {};
 
    for (mesa_shader_stage stage = MESA_SHADER_VERTEX;
         stage < ARRAY_SIZE(variants); stage = static_cast<mesa_shader_stage>(stage + 1)) {
@@ -2438,8 +2484,12 @@ tu_emit_program_state(struct tu_cs *sub_cs,
 
   /* Don't use the binning pass variant when GS is present because we don't
    * support compiling correct binning pass variants with GS.
+   *
+   * shaders[MESA_SHADER_VERTEX] is NULL for a mesh pipeline under TU_MESH:
+   * there is no VS at all, and the mesh program is launched by the AQE
+   * packet rather than by the SP_VS block. Nothing to emit then.
    */
-   if (variants[MESA_SHADER_GEOMETRY]) {
+   if (!shaders[MESA_SHADER_VERTEX] || variants[MESA_SHADER_GEOMETRY]) {
       prog->vs_binning_state = prog->vs_state;
    } else {
       prog->vs_binning_state =
@@ -2451,10 +2501,14 @@ tu_emit_program_state(struct tu_cs *sub_cs,
    prog->hs_state = draw_states[MESA_SHADER_TESS_CTRL];
    prog->ds_state = draw_states[MESA_SHADER_TESS_EVAL];
    prog->gs_state = draw_states[MESA_SHADER_GEOMETRY];
-   prog->gs_binning_state =
-      (safe_variants & (1u << MESA_SHADER_GEOMETRY)) ?
-      shaders[MESA_SHADER_GEOMETRY]->safe_const_binning_state :
-      shaders[MESA_SHADER_GEOMETRY]->binning_state;
+   if (shaders[MESA_SHADER_GEOMETRY]) {
+      prog->gs_binning_state =
+         (safe_variants & (1u << MESA_SHADER_GEOMETRY)) ?
+         shaders[MESA_SHADER_GEOMETRY]->safe_const_binning_state :
+         shaders[MESA_SHADER_GEOMETRY]->binning_state;
+   } else {
+      prog->gs_binning_state = {};
+   }
    prog->fs_state = draw_states[MESA_SHADER_FRAGMENT];
 
    const struct ir3_shader_variant *vs = variants[MESA_SHADER_VERTEX];
@@ -2480,18 +2534,31 @@ tu_emit_program_state(struct tu_cs *sub_cs,
       last_variant = vs;
    }
 
-   prog->per_view_viewport =
-      !last_variant->writes_viewport &&
-      (dev->vk.enabled_features.multiviewPerViewViewports ||
-       (shaders[MESA_SHADER_FRAGMENT]->fs.has_fdm &&
-       dev->physical_device->info->props.has_per_view_viewport));
-   prog->per_layer_viewport = last_shader->per_layer_viewport;
-   prog->fake_single_viewport =
-      (prog->per_view_viewport &&
-       !dev->vk.enabled_features.multiviewPerViewViewports) ||
-      prog->per_layer_viewport;
-   prog->writes_shading_rate = last_variant->writes_shading_rate;
-   prog->reads_shading_rate = fs->reads_shading_rate;
+   if (last_variant) {
+      prog->per_view_viewport =
+         !last_variant->writes_viewport &&
+         (dev->vk.enabled_features.multiviewPerViewViewports ||
+          (shaders[MESA_SHADER_FRAGMENT]->fs.has_fdm &&
+          dev->physical_device->info->props.has_per_view_viewport));
+      prog->per_layer_viewport = last_shader->per_layer_viewport;
+      prog->fake_single_viewport =
+         (prog->per_view_viewport &&
+          !dev->vk.enabled_features.multiviewPerViewViewports) ||
+         prog->per_layer_viewport;
+      prog->writes_shading_rate = last_variant->writes_shading_rate;
+      prog->reads_shading_rate = fs->reads_shading_rate;
+   } else {
+      /* No VS/GS/TES at all: a VK_EXT_mesh_shader pipeline under TU_MESH. Its
+       * mesh program is launched by the AQE packet, not by SP_x state, so
+       * there is no last graphics stage to take these flags from. Leave them
+       * false; the mesh path does not consult them.
+       */
+      prog->per_view_viewport = false;
+      prog->per_layer_viewport = false;
+      prog->fake_single_viewport = false;
+      prog->writes_shading_rate = false;
+      prog->reads_shading_rate = false;
+   }
 }
 
 static const enum mesa_vk_dynamic_graphics_state tu_vertex_input_state[] = {

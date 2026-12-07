@@ -3493,6 +3493,14 @@ tu_shader_cache_process_blob(IO &io, struct tu_shader *shader)
    default:
       break;
    }
+
+   /* Appended, not inserted: a blob written before these fields existed ends
+    * here, and the reader returns zeroes past the end, so an old cached shader
+    * deserializes as has_mesh_layout == false instead of shifting every field
+    * after it. */
+   io.boolean(shader->has_mesh_layout);
+   if (shader->has_mesh_layout)
+      io.bytes(&shader->mesh_layout, sizeof(shader->mesh_layout));
 }
 
 static bool
@@ -3663,7 +3671,14 @@ tu_lower_nir(struct tu_device *dev,
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
             nir_address_format_64bit_global_32bit_offset);
 
-   if (nir->info.stage == MESA_SHADER_COMPUTE) {
+   /* VK_EXT_mesh_shader: the mesh NIR lowering writes its staging records
+    * through nir_store_shared, so a mesh shader's shared variables need the
+    * same explicit-IO lowering a compute shader gets. The stage is still MESH
+    * here (it is rewritten to COMPUTE only after tu_link_shaders and the AQE
+    * lowering), so the compute test alone would leave them as raw derefs.
+    * Gated on TU_MESH so nothing changes when the extension is off. */
+   if (nir->info.stage == MESA_SHADER_COMPUTE ||
+       (nir->info.stage == MESA_SHADER_MESH && getenv("TU_MESH") != NULL)) {
       NIR_PASS(_, nir, nir_lower_vars_to_explicit_types,
                nir_var_mem_shared, shared_type_info);
       NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_shared,
@@ -3717,34 +3732,18 @@ tu_lower_nir(struct tu_device *dev,
 
    ir3_nir_lower_io(nir);
 
-   /* VK_EXT_mesh_shader: the AQE metadata lowering, at the vendor's point in
-    * the sequence. tu_nir_lower_mesh() is a *consumer* of the two mesh store
-    * intrinsics: upstream nir_lower_io():emit_store() (0xb97d3c/0xb97d48)
-    * turns a store to an arrayed gl_MeshVerticesEXT / gl_MeshPrimitivesEXT
-    * variable into store_per_vertex_output (885) or
-    * store_per_primitive_output (883) from the variable's metadata alone.
-    * Running it any earlier -- as this tree did, returning above -- fed the
-    * lowering raw store_output and no assigned driver_location, so nothing it
-    * looks for existed. The vendor order in tu_compile_shaders is
-    * nir_lower_io (0xa08d30) -> ... -> tu_nir_lower_mesh (0xa0c25c), i.e.
-    * after I/O lowering, before tu_shader_create.
-    *
-    * The layout is still a local: the vendor keeps it per pipeline, but
-    * nothing in this tree can bind a mesh pipeline yet, so there is no owner
-    * to hand it to. tu_mesh_layout_fill() is the vendor prologue
-    * (0x9ad5e8-0x9ad654), which reads the shader's mesh limits and topology.
-    *
-    * Gated the way the extension is advertised (tu_device.cc).
+   /* VK_EXT_mesh_shader: the AQE metadata lowering (tu_nir_lower_mesh) does
+    * NOT run here. It removes the mesh output variables by rewriting them
+    * into global/shared AQE stores, so it has to run after the cross-stage
+    * NIR bulk linking (nir_opt_varyings_bulk / nir_recompute_io_bases, i.e.
+    * tu_link_shaders() in this tree) that may still rewrite those varyings.
+    * The vendor order in tu_compile_shaders is nir_lower_io (0xa08d30) ->
+    * nir_recompute_io_bases/nir_opt_varyings_bulk (0xa0bca0) ->
+    * tu_nir_lower_mesh (0xa0c25c) -> tu_shader_create (0xa0cc90); the call
+    * now sits at the same point below, and fills the pipeline's
+    * tu_mesh_shader_layout there. tu_nir_prepare_mesh() (0xa0b90c) stays at
+    * the top of this function, where the vendor has it.
     */
-   if (getenv("TU_MESH") != NULL &&
-       (nir->info.stage == MESA_SHADER_MESH ||
-        nir->info.stage == MESA_SHADER_TASK)) {
-      struct tu_mesh_shader_layout mesh_layout;
-
-      tu_mesh_layout_init(&mesh_layout);
-      tu_mesh_layout_fill(&mesh_layout, nir);
-      NIR_PASS(_, nir, tu_nir_lower_mesh, &mesh_layout);
-   }
 
    if (key->emulate_alpha_to_coverage)
       lower_alpha_to_coverage(nir);
@@ -3768,6 +3767,9 @@ tu_shader_create(struct tu_device *dev,
       return VK_ERROR_OUT_OF_HOST_MEMORY;
 
    shader->per_layer_viewport = info->per_layer_viewport;
+   shader->has_mesh_layout = info->has_mesh_layout;
+   if (info->has_mesh_layout)
+      shader->mesh_layout = info->mesh_layout;
 
    if (nir->info.stage == MESA_SHADER_FRAGMENT &&
        key->fdm_per_layer) {
@@ -3946,7 +3948,8 @@ tu_link_shaders(struct tu_device *dev,
                 nir_shader **shaders,
                 unsigned shaders_count)
 {
-   nir_shader *link_shaders[MESA_SHADER_STAGES] = {};
+   nir_shader *link_shaders[MESA_SHADER_MESH_STAGES] = {};
+   STATIC_ASSERT(MESA_SHADER_MESH_STAGES == MESA_SHADER_MESH + 1);
    assert(shaders_count <= ARRAY_SIZE(link_shaders));
 
    unsigned link_shaders_count = 0;
@@ -4002,14 +4005,24 @@ tu_compile_shaders(struct tu_device *device,
                    char **nir_initial_disasm,
                    void *nir_initial_disasm_mem_ctx,
                    nir_shader **nir_out,
+                   struct tu_shader_info *shader_infos,
                    VkPipelineCreationFeedback *stage_feedbacks)
 {
    struct ir3_shader_key ir3_key = {};
-   struct tu_shader_info info[MESA_SHADER_STAGES] = {};
    VkResult result = VK_SUCCESS;
    void *mem_ctx = ralloc_context(NULL);
 
-   for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage < MESA_SHADER_STAGES;
+   /* nir[], keys[], info[] and stage_feedbacks[] are all indexed by
+    * mesa_shader_stage, so they must cover every stage the builder can hand
+    * us: MESH (7) under TU_MESH, TASK (6) only far enough to be refused. The
+    * arrays themselves are owned by the caller except shader_infos, which is
+    * an out-parameter.
+    */
+   STATIC_ASSERT(MESA_SHADER_MESH_STAGES == MESA_SHADER_MESH + 1);
+   STATIC_ASSERT(MESA_SHADER_TASK < MESA_SHADER_MESH);
+
+   for (mesa_shader_stage stage = MESA_SHADER_VERTEX;
+        stage < MESA_SHADER_MESH_STAGES;
         stage = static_cast<mesa_shader_stage>(stage + 1)) {
       const VkPipelineShaderStageCreateInfo *stage_info = stage_infos[stage];
       if (!stage_info)
@@ -4049,7 +4062,7 @@ tu_compile_shaders(struct tu_device *device,
 
    if (nir_initial_disasm) {
       for (mesa_shader_stage stage = MESA_SHADER_VERTEX;
-           stage < MESA_SHADER_STAGES;
+           stage < MESA_SHADER_MESH_STAGES;
            stage = static_cast<mesa_shader_stage>(stage + 1)) {
       if (!nir[stage])
          continue;
@@ -4059,45 +4072,70 @@ tu_compile_shaders(struct tu_device *device,
       }
    }
 
-   for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage < MESA_SHADER_STAGES;
+   for (mesa_shader_stage stage = MESA_SHADER_VERTEX;
+        stage < MESA_SHADER_MESH_STAGES;
         stage = static_cast<mesa_shader_stage>(stage + 1)) {
       if (!nir[stage])
          continue;
 
       int64_t stage_start = os_time_get_nano();
 
-      tu_lower_nir(device, nir[stage], &keys[stage], &ir3_key, &info[stage]);
+      tu_lower_nir(device, nir[stage], &keys[stage], &ir3_key,
+                   &shader_infos[stage]);
 
       stage_feedbacks[stage].duration += os_time_get_nano() - stage_start;
    }
 
-   /* The mesh/task NIR now exists and has been through tu_lower_nir(), which
-    * for those stages fills the AQE layout and runs tu_nir_lower_mesh(). There
-    * the slice stops: ir3 has no MESA_SHADER_MESH or MESA_SHADER_TASK stage in
-    * this tree. ir3_shader_from_nir() would carry the stage into the variant,
-    * ir3_nir_lower_io_vars_to_temporaries() would treat the mesh outputs as
-    * ordinary shader outputs, and tu6_emit_variant() would reach its
-    * `default: UNREACHABLE("unknown shader stage")`. Refuse cleanly under the
-    * same TU_MESH opt-in instead of aborting deeper in the compiler.
-    *
-    * This is now a backstop rather than the active gate: every array here is
-    * sized MESA_SHADER_STAGES (which ends at MESA_SHADER_COMPUTE), so the stage
-    * cannot even be represented, and tu_pipeline_builder_compile_shaders()
-    * refuses a stage >= MESA_SHADER_STAGES before it can index stage_infos[].
-    * It stays so that growing those arrays cannot silently walk into ir3
-    * without either a working mesh stage or this error.
+   /* The task stage is still refused: tu_nir_prepare_task() and the
+    * lower_task_intrinsic() half of the AQE decode are not ported, so a task
+    * shader cannot be lowered into anything ir3 would compile. The mesh stage
+    * is no longer refused here - tu_pipeline_builder_compile_shaders() has
+    * already accepted it under TU_MESH - but it is only accepted as far as
+    * the code below can carry it: the lowered stage is handed to ir3 as a
+    * compute variant (see the rewrite in the tu_shader_create loop), which is
+    * what the vendor does as well (no ir3_*mesh* symbol exists in the
+    * vendor .so; P6-MESH-DECODE.md D3).
     */
-   if (getenv("TU_MESH") != NULL &&
-       (nir[MESA_SHADER_MESH] || nir[MESA_SHADER_TASK])) {
+   if (nir[MESA_SHADER_TASK]) {
       result = VK_ERROR_FEATURE_NOT_PRESENT;
       goto fail;
    }
 
-   tu_link_shaders(device, nir, MESA_SHADER_STAGES);
+   tu_link_shaders(device, nir, MESA_SHADER_MESH_STAGES);
+
+   /* VK_EXT_mesh_shader: the AQE layout and tu_nir_lower_mesh(), after
+    * cross-stage linking and before tu_shader_create - the vendor's
+    * 0xa0bca0 -> 0xa0c25c -> 0xa0cc90 order. The layout is per pipeline: it
+    * is filled here, copied to tu_pipeline::mesh_layout by the caller, and
+    * read back by CmdDrawMeshTasksEXT. Lowering before the link would feed
+    * the pass NIR that nir_opt_varyings_bulk can still rewrite.
+    *
+    * tu_nir_lower_mesh() also grows nir->info.shared_size to the layout's
+    * staging limit, which has to happen before ir3 finalizes the shader.
+    */
+   if (nir[MESA_SHADER_MESH] != NULL) {
+      /* Defensive: the builder refuses a mesh stage without the TU_MESH
+       * opt-in, and this keeps the unset case a clean error even if another
+       * caller ever reaches here.
+       */
+      if (getenv("TU_MESH") == NULL) {
+         result = VK_ERROR_FEATURE_NOT_PRESENT;
+         goto fail;
+      }
+
+      struct tu_shader_info *mesh_info = &shader_infos[MESA_SHADER_MESH];
+
+      tu_mesh_layout_init(&mesh_info->mesh_layout);
+      tu_mesh_layout_fill(&mesh_info->mesh_layout, nir[MESA_SHADER_MESH]);
+      NIR_PASS(_, nir[MESA_SHADER_MESH], tu_nir_lower_mesh,
+               &mesh_info->mesh_layout);
+      mesh_info->has_mesh_layout = true;
+   }
 
    if (nir_out) {
       for (mesa_shader_stage stage = MESA_SHADER_VERTEX;
-           stage < MESA_SHADER_STAGES; stage = static_cast<mesa_shader_stage>(stage + 1)) {
+           stage < MESA_SHADER_MESH_STAGES;
+           stage = static_cast<mesa_shader_stage>(stage + 1)) {
          if (!nir[stage])
             continue;
 
@@ -4155,12 +4193,30 @@ tu_compile_shaders(struct tu_device *device,
    if (nir[MESA_SHADER_TESS_CTRL] && !nir[MESA_SHADER_FRAGMENT])
       ir3_key.tcs_store_primid = true;
 
-   for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage < MESA_SHADER_STAGES;
+   for (mesa_shader_stage stage = MESA_SHADER_VERTEX;
+        stage < MESA_SHADER_MESH_STAGES;
         stage = static_cast<mesa_shader_stage>(stage + 1)) {
       if (!nir[stage] || shaders[stage])
          continue;
 
       int64_t stage_start = os_time_get_nano();
+
+      /* VK_EXT_mesh_shader: ir3 has no mesh stage, so the lowered mesh
+       * program is compiled exactly like a workgroup (compute) program - the
+       * vendor does the same, and its tu_nir_prepare_mesh() is a
+       * nir_lower_compute_system_values() with lower_workgroup_id_to_index
+       * (P6-MESH-DECODE.md D3). The Vulkan stage stays MESH: active_stages is
+       * not touched, only the view ir3 sees.
+       *
+       * Everything derived from info.mesh (max_vertices_out,
+       * max_primitives_out, primitive_type) has already been read by
+       * tu_mesh_layout_fill() into shader_infos[MESH].mesh_layout (0x34/0x38/
+       * 0x08), which is the copy the draw path uses; nir_shader_info puts the
+       * mesh limits and the compute fields in one union, so reading
+       * info.mesh after this point would be reading the compute view.
+       */
+      if (stage == MESA_SHADER_MESH && shader_infos[stage].has_mesh_layout)
+         nir[stage]->info.stage = MESA_SHADER_COMPUTE;
 
       unsigned char shader_blake3[BLAKE3_KEY_LEN + 1];
       memcpy(shader_blake3, pipeline_blake3, BLAKE3_KEY_LEN);
@@ -4168,7 +4224,7 @@ tu_compile_shaders(struct tu_device *device,
 
       result = tu_shader_create(device,
                                 &shaders[stage], nir[stage], &keys[stage],
-                                &info[stage],
+                                &shader_infos[stage],
                                 &ir3_key, shader_blake3, sizeof(shader_blake3),
                                 layout, !!nir_initial_disasm);
       if (result != VK_SUCCESS) {
@@ -4185,7 +4241,8 @@ tu_compile_shaders(struct tu_device *device,
 fail:
    ralloc_free(mem_ctx);
 
-   for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage < MESA_SHADER_STAGES;
+   for (mesa_shader_stage stage = MESA_SHADER_VERTEX;
+        stage < MESA_SHADER_MESH_STAGES;
         stage = static_cast<mesa_shader_stage>(stage + 1)) {
       if (shaders[stage]) {
          tu_shader_destroy(device, shaders[stage]);

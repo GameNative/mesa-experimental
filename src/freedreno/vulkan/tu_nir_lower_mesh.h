@@ -240,22 +240,26 @@ void tu_mesh_aqe_t12_bitmap_operands(nir_builder *b, nir_def *index,
  *
  * Only mesh and task shaders are touched; anything else returns false without
  * modifying the shader. The caller is additionally responsible for the TU_MESH
- * environment gate -- see the call site in tu_lower_nir().
+ * environment gate -- see the call site in tu_compile_shaders(), which runs it
+ * after tu_link_shaders() and before tu_shader_create(), i.e. the vendor's
+ * 0xa0bca0 -> 0xa0c25c -> 0xa0cc90 order.
  *
  * Ordering matters and is the caller's: the intrinsics this pass consumes
  * (store_per_vertex_output / store_per_primitive_output) are created by
- * nir_lower_io(), which in the vendor runs earlier in tu_lower_nir (P6 D3).
- * Run this pass before that and it finds nothing to rewrite.
+ * nir_lower_io() inside tu_lower_nir (P6 D3), and the cross-stage bulk link
+ * that may still rewrite those varyings has to be done with them: run this
+ * pass before either and it finds nothing to rewrite, or rewrites NIR that is
+ * about to be replaced.
  *
- * What is NOT ported: the vendor's other half, which fills the layout from the
- * compiled shader (0x9ad480-0x9ad6e0: region sizes, shader+0x1b4/0x1b6
- * limits, the 0x158/0x1d8 output tables, the flag bytes). @p layout must
- * therefore already carry record_stride, max_prims, fmt_class and
- * preclear_count from tu_mesh_layout_init()/tu_mesh_layout_set_topology(),
- * plus region_end_dup (0x04) and the four staging bases (0x1c..0x28) that the
- * shading-rate and indices arms use as their shared-memory constants; while
- * preclear_count is zero -- which it is, no writer for layout[0x40] is
- * decoded -- this inserts nothing and the call is free.
+ * @p layout must already be populated from the same shader by the caller:
+ * tu_mesh_layout_init() (0x49 sentinel, both 0xffff tables) followed by
+ * tu_mesh_layout_fill() (the vendor prologue at 0x9ad480-0x9ad6e0: region
+ * sizes, shader+0x1b4/0x1b6 limits, topology stride, the 0x158/0x1d8 output
+ * tables and the staging-base chain), which is what tu_compile_shaders() does.
+ * The flag bytes with no decoded writer (0x4b/0x4c/0x4d..0x54/0x55/0x56) stay
+ * zero, which is why the shading-rate and indices arms read zero constants;
+ * with preclear_count zero (no writer for layout[0x40] is decoded) the
+ * prologue pre-clear inserts nothing and that half of the call is free.
  */
 bool tu_nir_lower_mesh(nir_shader *nir, struct tu_mesh_shader_layout *layout);
 

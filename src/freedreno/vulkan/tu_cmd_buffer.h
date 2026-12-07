@@ -498,6 +498,14 @@ struct tu_cmd_state
 
    const struct tu_program_state *program;
 
+   /* The currently bound graphics pipeline, or NULL. VK_EXT_mesh_shader
+    * (TU_MESH) needs it at draw time: the AQE dispatch packet's region sizes
+    * come from tu_pipeline::mesh_layout, which only the pipeline carries.
+    * Vulkan keeps a bound pipeline alive until it is unbound or the command
+    * buffer is reset, so the pointer is valid for every recorded draw.
+    */
+   struct tu_pipeline *pipeline;
+
    struct tu_render_pass_state rp;
 
    struct vk_render_pass_state vk_rp;

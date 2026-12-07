@@ -5756,6 +5756,11 @@ tu_CmdBindPipeline(VkCommandBuffer commandBuffer,
    vk_cmd_set_dynamic_graphics_state(&cmd->vk,
                                      &gfx_pipeline->dynamic_state);
    cmd->state.program = &pipeline->program;
+   /* Kept for the VK_EXT_mesh_shader draw path, which needs
+    * pipeline->mesh_layout (TU_MESH). NULL-initialised with the rest of
+    * cmd->state.
+    */
+   cmd->state.pipeline = pipeline;
 
    cmd->state.load_state = pipeline->load_state;
    cmd->state.prim_order_gmem = pipeline->prim_order.state_gmem;
@@ -9950,14 +9955,14 @@ TU_GENX(tu_CmdDrawIndirectByteCountEXT);
  * "mesh_aqe_memory" BO the packet addresses -- all decoded instruction by
  * instruction from libvulkan_freedreno.so (docs/port-rutabaga-v27/P6-MESH-DECODE.md).
  *
- * What is not: the mesh pipeline, the NIR lowering that fills the layout, and
- * the const-file write that publishes the T8/T10/T12 bases to the shader.
- * The layout is therefore only the subset the decode pins without NIR (the 0x49
- * sentinel and the two 0xffff tables), and every shader-derived layout field is
- * zero rather than guessed -- see tu_mesh_layout_init() and
- * tu_mesh_aqe_dispatch_fill(). A packet emitted here carries a real BO address
- * and real region offsets, and is still semantically inert because no shader
- * exists that could consume it.
+ * What is not: the const-file write that publishes the T8/T10/T12 bases to the
+ * shader, and tu_mesh_draw_begin()'s program binding (the vendor's 0x97c438
+ * takes (cmd_buffer*, tu_cs*) and returns the layout from the bound pipeline).
+ * The layout itself is no longer zero: it is filled per pipeline by
+ * tu_compile_shaders() (tu_mesh_layout_init/fill + tu_nir_lower_mesh) and
+ * stored on tu_pipeline, so a packet emitted for a bound mesh pipeline carries
+ * the real region sizes. Fields the decode does not establish stay zero --
+ * see tu_mesh_aqe_dispatch_fill().
  * ------------------------------------------------------------------------- */
 
 /**
@@ -10008,9 +10013,9 @@ tu_emit_mesh_view_state(struct tu_cs *cs, uint32_t view_mask,
  *   region_size    flags ? 0x1000 : (total >> 1); "total" is undecoded.
  *   sink_addr      an opaque heap-top address with no counterpart here.
  *
- * @p layout is the per-pipeline mesh layout; it is all-zero today because
- * tu_nir_lower_mesh does not exist in this tree, so both size budgets come out
- * as zero. @p aqe_bo is the device-wide mesh_aqe_memory buffer from
+ * @p layout is the per-pipeline mesh layout from tu_pipeline::mesh_layout, so
+ * both size budgets are the real ones for the bound mesh program. @p aqe_bo is
+ * the device-wide mesh_aqe_memory buffer from
  * tu_mesh_draw_begin(); its GPU address is what makes the packet point at real
  * memory instead of 0. @p indirect_va is used only by the indirect form, whose
  * p1/p2 carry the three-count buffer's GPU address in place of the grid counts.
@@ -10050,9 +10055,11 @@ tu_CmdDrawMeshTasksEXT(VkCommandBuffer commandBuffer,
       return;
 
    /* The vendor entry point (0x94a0a0) opens with tu_mesh_draw_begin(), which
-    * returns NULL unless a mesh pipeline is bound, and bails out.  No pipeline
-    * in this tree can have a mesh shader, so the loop below is a debug path:
-    * it emits the packet, and no shader exists that could read it.
+    * returns NULL unless a mesh pipeline is bound, and bails out.  The same
+    * admission test here is that the bound graphics pipeline carries a mesh
+    * layout: tu_compile_shaders() fills it from the mesh stage's NIR (after
+    * linking, via tu_nir_lower_mesh) and tu_pipeline_builder_compile_shaders()
+    * copies it onto the pipeline.  No layout, no mesh program, no packet.
     *
     * tu_mesh_draw_begin() also creates/maps/zeroes the device-wide
     * mesh_aqe_memory BO if this is the first mesh draw, which is what gives the
@@ -10066,17 +10073,31 @@ tu_CmdDrawMeshTasksEXT(VkCommandBuffer commandBuffer,
     * equivalent in this tree is cmd->state.vk_mv.view_mask, which is what the
     * rest of the driver uses for multiview.  They are not proven identical.
     */
+   const struct tu_pipeline *pipeline = cmd->state.pipeline;
+   if (!pipeline || !pipeline->has_mesh_layout)
+      return;
+
+   /* 0x97c494: tu_mesh_draw_begin calls tu6_draw_common(cmd, cs, 0, 0) before
+    * emitting any mesh state; the normal draw entry points do this through
+    * their own helpers, and the AQE path has no other caller. */
+   tu6_draw_common<CHIP>(cmd, &cmd->draw_cs, false, 0);
+
    struct tu_mesh_draw_state mesh;
    if (!tu_mesh_draw_begin(cmd->device, &mesh))
       return;
 
-   /* The vendor reads this back from the compiled mesh shader (tu_compile_shaders
-    * allocates it and tu_nir_lower_mesh fills it).  Until that exists, only the
-    * constants the decode pins without NIR are set, i.e. the 0x49 sentinel and
-    * the two 0xffff tables; every shader-derived field stays zero.
+   /* 0x97c5f4/0x97c604: bind the mesh program before the AQE packet. The
+    * vendor re-emits the pipeline's prebuilt state here; this tree's state was
+    * built by tu6_emit_variant() from the compute-compiled mesh variant. */
+   struct tu_shader *mesh_shader = pipeline->shaders[MESA_SHADER_MESH];
+   if (mesh_shader)
+      tu_mesh_emit_program_state(&cmd->draw_cs, &mesh_shader->state);
+
+   /* The per-pipeline layout: region sizes, record strides and the two
+    * output-offset tables the AQE packet and the shader's T8/T10/T12 writes
+    * are sized from.
     */
-   struct tu_mesh_shader_layout layout;
-   tu_mesh_layout_init(&layout);
+   const struct tu_mesh_shader_layout *layout = &pipeline->mesh_layout;
 
    const uint32_t view_mask = cmd->state.vk_mv.view_mask;
    unsigned views = MAX2(view_mask, 1u);
@@ -10085,11 +10106,11 @@ tu_CmdDrawMeshTasksEXT(VkCommandBuffer commandBuffer,
       const int view = u_bit_scan(&views);
 
       tu_emit_mesh_view_state(&cmd->draw_cs, view_mask, view, 0);
-      tu_emit_mesh_aqe_packet(cmd, &layout, mesh.aqe_bo, groupCountX,
+      tu_emit_mesh_aqe_packet(cmd, layout, mesh.aqe_bo, groupCountX,
                               groupCountY, groupCountZ, 0, iteration, false);
    }
 
-   tu_mesh_draw_end(&mesh);
+   tu_mesh_draw_end(cmd, &cmd->draw_cs, &mesh);
 }
 TU_GENX(tu_CmdDrawMeshTasksEXT);
 
@@ -10110,13 +10131,29 @@ tu_CmdDrawMeshTasksIndirectEXT(VkCommandBuffer commandBuffer,
    /* 0x94a180: one packet per (draw, view).  A draw's three counts live
     * `draw * stride` bytes into the buffer, and the packet carries that address
     * with zero grid counts (0x94a234-0x94a240).
+    *
+    * Same admission test as the direct form: the bound pipeline must carry a
+    * mesh layout, otherwise there is no mesh program to dispatch.
     */
+   const struct tu_pipeline *pipeline = cmd->state.pipeline;
+   if (!pipeline || !pipeline->has_mesh_layout)
+      return;
+
+   /* 0x97c494: see tu_CmdDrawMeshTasksEXT. */
+   tu6_draw_common<CHIP>(cmd, &cmd->draw_cs, false, 0);
+
    struct tu_mesh_draw_state mesh;
    if (!tu_mesh_draw_begin(cmd->device, &mesh))
       return;
 
-   struct tu_mesh_shader_layout layout;
-   tu_mesh_layout_init(&layout);
+   /* 0x97c5f4/0x97c604: bind the mesh program before the AQE packet; see
+    * tu_CmdDrawMeshTasksEXT. One bind for the whole indirect loop, as the
+    * vendor does it in tu_mesh_draw_begin(). */
+   struct tu_shader *mesh_shader = pipeline->shaders[MESA_SHADER_MESH];
+   if (mesh_shader)
+      tu_mesh_emit_program_state(&cmd->draw_cs, &mesh_shader->state);
+
+   const struct tu_mesh_shader_layout *layout = &pipeline->mesh_layout;
 
    const uint64_t base = vk_buffer_address(&buf->vk, offset);
    const uint32_t view_mask = cmd->state.vk_mv.view_mask;
@@ -10134,13 +10171,13 @@ tu_CmdDrawMeshTasksIndirectEXT(VkCommandBuffer commandBuffer,
 
          /* 0x94a218 passes the draw index, not 0, as the third argument. */
          tu_emit_mesh_view_state(&cmd->draw_cs, view_mask, view, draw);
-         tu_emit_mesh_aqe_packet(cmd, &layout, mesh.aqe_bo, 0, 0, 0, addr,
+         tu_emit_mesh_aqe_packet(cmd, layout, mesh.aqe_bo, 0, 0, 0, addr,
                                  iteration, true);
          iteration++;
       }
    }
 
-   tu_mesh_draw_end(&mesh);
+   tu_mesh_draw_end(cmd, &cmd->draw_cs, &mesh);
 }
 TU_GENX(tu_CmdDrawMeshTasksIndirectEXT);
 

@@ -600,11 +600,32 @@ struct tu_mesh_draw_state
  * unless a mesh pipeline is bound; there is no such pipeline here, so the only
  * admission test is that the BO could be allocated).
  *
- * end: 0x97d0ac (0x194 bytes) is not decoded, so nothing is asserted about its
- * body; there is deliberately no guesswork here beyond dropping the reference.
+ * end: 0x97d0ac: VPC_UNKNOWN_CNTL (0x9313) = 0 and the vertex-buffer draw
+ * state re-armed; the AQE BO itself is device-lifetime (tu_DestroyDevice).
  */
+struct tu_cmd_buffer;
 bool tu_mesh_draw_begin(struct tu_device *dev, struct tu_mesh_draw_state *state);
-void tu_mesh_draw_end(struct tu_mesh_draw_state *state);
+void tu_mesh_draw_end(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+                      struct tu_mesh_draw_state *state);
+
+/**
+ * Bind the mesh program for the following AQE packet.
+ *
+ * tu_mesh_draw_begin() re-emits the pipeline's prebuilt mesh program state as
+ * descriptor B of a CP_SET_DRAW_STATE (0x97c5f4 header, 0x97c604 iova) right
+ * before the opcode-0x7a dispatch. The vendor's state lives at pipeline+0x2b0,
+ * which is draw-state slot 2 (VS_BINNING in this tree's enum); the flags it
+ * uses are DIRTY|GMEM|SYSMEM, not BINNING, so tu_cs_emit_draw_state() cannot
+ * emit it. This helper emits the same descriptor shape for a state this tree
+ * built itself (the mesh stage compiles as a compute variant, so the state
+ * carries the SP_CS_* block).
+ *
+ * @p state is the mesh shader's tu_draw_state (tu_shader::state). If it is
+ * empty the descriptor is emitted disabled, as the vendor does (0x97c5e8
+ * csel).
+ */
+void tu_mesh_emit_program_state(struct tu_cs *cs,
+                                const struct tu_draw_state *state);
 
 /**
  * Everything the packet needs. Inputs come from tu_mesh_shader_layout and from

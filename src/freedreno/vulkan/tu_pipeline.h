@@ -17,6 +17,14 @@
 #include "tu_shader.h"
 #include "tu_suballoc.h"
 
+/* Every per-stage table in this file is indexed by mesa_shader_stage and sized
+ * MESA_SHADER_MESH_STAGES so that a VK_EXT_mesh_shader stage (7) has a slot;
+ * MESA_SHADER_TASK (6) is inside the range but still refused at pipeline
+ * creation.
+ */
+static_assert(MESA_SHADER_MESH_STAGES == MESA_SHADER_MESH + 1,
+              "tu per-stage tables assume MESH is the last stage");
+
 enum tu_dynamic_state
 {
    TU_DYNAMIC_STATE_VIEWPORT,
@@ -69,8 +77,12 @@ struct tu_nir_shaders
 
    /* This is optional, and is only filled out when a library pipeline is
     * compiled with RETAIN_LINK_TIME_OPTIMIZATION_INFO.
+    *
+    * MESA_SHADER_MESH_STAGES, not MESA_SHADER_STAGES: a retained mesh stage
+    * lives at index MESA_SHADER_MESH (7) and is stored (with its stage still
+    * MESH) before tu_compile_shaders() rewrites the compiled copy to COMPUTE.
     */
-   nir_shader *nir[MESA_SHADER_STAGES];
+   nir_shader *nir[MESA_SHADER_MESH_STAGES];
 };
 
 extern const struct vk_pipeline_cache_object_ops tu_nir_shaders_ops;
@@ -108,9 +120,13 @@ struct tu_program_state
 
       struct tu_push_constant_range shared_consts;
 
-      struct tu_program_descriptor_linkage link[MESA_SHADER_STAGES];
+      /* Indexed by mesa_shader_stage, so both cover MESH (7): the lowered
+       * mesh stage is compiled as a compute variant but still lives at its
+       * Vulkan stage index.
+       */
+      struct tu_program_descriptor_linkage link[MESA_SHADER_MESH_STAGES];
 
-      char stage_blake3[MESA_SHADER_STAGES][BLAKE3_HEX_LEN];
+      char stage_blake3[MESA_SHADER_MESH_STAGES][BLAKE3_HEX_LEN];
 
       unsigned dynamic_descriptor_offsets[MAX_SETS];
 
@@ -221,9 +237,20 @@ struct tu_pipeline
    /* draw states for the pipeline */
    struct tu_draw_state load_state;
 
-   struct tu_shader *shaders[MESA_SHADER_STAGES];
+   /* Indexed by mesa_shader_stage: shaders[MESA_SHADER_MESH] is the lowered
+    * mesh stage, compiled as a compute variant.
+    */
+   struct tu_shader *shaders[MESA_SHADER_MESH_STAGES];
 
    struct tu_program_state program;
+
+   /* VK_EXT_mesh_shader (TU_MESH only): the AQE layout tu_nir_lower_mesh()
+    * produced for this pipeline's mesh stage, zero and has_mesh_layout ==
+    * false for every pipeline without one. CmdDrawMeshTasksEXT reads it for
+    * the T8/T10/T12 region sizes; a draw with no mesh layout is dropped.
+    */
+   bool has_mesh_layout;
+   struct tu_mesh_shader_layout mesh_layout;
 
    struct tu_lrz_blend lrz_blend;
    struct tu_bandwidth bandwidth;
@@ -245,10 +272,14 @@ struct tu_graphics_lib_pipeline {
    void *state_data;
 
    struct tu_nir_shaders *nir_shaders;
+   /* Indexed by mesa_shader_stage; MESA_SHADER_MESH_STAGES so that a mesh
+    * stage (7) retained by a graphics library is stored in bounds and
+    * re-imported by a later LTO link instead of being dropped.
+    */
    struct {
       nir_shader *nir;
       struct tu_shader_key key;
-   } shaders[MESA_SHADER_FRAGMENT + 1];
+   } shaders[MESA_SHADER_MESH_STAGES];
 
    /* Used to stitch together an overall layout for the final pipeline. */
    struct tu_descriptor_set_layout *layouts[MAX_SETS];

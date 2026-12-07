@@ -14,6 +14,7 @@
 
 #include "tu_cs.h"
 #include "tu_descriptor_set.h"
+#include "tu_mesh_aqe.h"
 #include "tu_suballoc.h"
 
 struct tu_inline_ubo
@@ -78,6 +79,13 @@ struct tu_shader
    struct tu_const_state const_state;
    uint32_t view_mask;
    uint8_t active_desc_sets;
+
+   /* VK_EXT_mesh_shader (TU_MESH only): the AQE layout of this (mesh) shader.
+    * Stored on the cached shader rather than only on the pipeline so a pure
+    * shader-cache hit still has it; tu_shader_cache_process_blob serializes it.
+    * Always zero/false for every other stage. */
+   bool has_mesh_layout;
+   struct tu_mesh_shader_layout mesh_layout;
 
    /* The dynamic buffer descriptor size for descriptor sets that we know
     * about. This is used when linking to piece together the sizes and from
@@ -154,6 +162,17 @@ struct tu_shader_key {
  */
 struct tu_shader_info {
    bool per_layer_viewport;
+
+   /* VK_EXT_mesh_shader (TU_MESH only): the AQE layout tu_nir_lower_mesh()
+    * filled from the mesh stage's NIR in tu_compile_shaders(), after
+    * cross-stage linking and before tu_shader_create(). This is the
+    * tu_mesh_shader_layout the draw path consumes, so it is also the copy
+    * that survives the union in nir_shader_info: mesh.max_vertices_out and
+    * mesh.max_primitives_out live at mesh_layout.max_vertices / .max_prims
+    * (0x34 / 0x38) once the stage has been rewritten to COMPUTE.
+    */
+   bool has_mesh_layout;
+   struct tu_mesh_shader_layout mesh_layout;
 };
 
 extern const struct vk_pipeline_cache_object_ops tu_shader_ops;
@@ -266,6 +285,7 @@ tu_compile_shaders(struct tu_device *device,
                    char **nir_initial_disasm,
                    void *nir_initial_disasm_mem_ctx,
                    nir_shader **nir_out,
+                   struct tu_shader_info *shader_infos,
                    VkPipelineCreationFeedback *stage_feedbacks);
 
 VkResult

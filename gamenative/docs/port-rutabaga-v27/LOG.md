@@ -279,3 +279,16 @@ with no `driver_location`.
 
 `verdict: open` — no mesh pipeline has run, so the tables are exercised only by the host arithmetic
 test. The two `store_shared` forms have never been through `nir_validate` or ir3.
+
+## 2026-12-07 · P6 mesh pipeline and draw path · build `—`
+
+**G0 build: pass**, zero warnings; host test `RESULT: OK`.
+
+`what:` a mesh pipeline is accepted (TASK stays refused), its lowered program compiles as a compute
+variant, and the layout travels on `tu_shader` so a shader-cache hit keeps it — appended to the cache
+blob, so an older blob reads as "no layout" rather than shifting fields. `CmdDrawMeshTasks*` binds the
+program and emits draw begin/end: one `CP_SET_DRAW_STATE` descriptor (GROUP_ID 2, `DIRTY|GMEM|SYSMEM`),
+and `VPC_UNKNOWN_CNTL` cleared at draw end with `TU_DRAW_STATE_VB` re-armed.
+
+`verdict: open` — this is the first commit that can reach hardware, and no title has run with
+`TU_MESH=1`.

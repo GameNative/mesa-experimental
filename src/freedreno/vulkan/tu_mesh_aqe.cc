@@ -11,6 +11,7 @@
 
 #include "nir/nir.h"
 #include "freedreno_pm4.h"
+#include "tu_cmd_buffer.h"
 #include "tu_cs.h"
 #include "tu_device.h"
 #include "tu_knl.h"
@@ -715,12 +716,35 @@ tu_mesh_draw_begin(struct tu_device *dev, struct tu_mesh_draw_state *state)
 }
 
 void
-tu_mesh_draw_end(struct tu_mesh_draw_state *state)
+tu_mesh_draw_end(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+                 struct tu_mesh_draw_state *state)
 {
-   /* tu_mesh_draw_end<8> (0x97d0ac, 0x194 bytes) has not been decoded, so this
-    * asserts nothing about it. The BO is device-lifetime and is released by
-    * tu_DestroyDevice, not here. */
+   /* 0x97d0ac (0x194 B): clear VPC_UNKNOWN_CNTL (0x9313, .rodata 0xafba0 = 0)
+    * at 0x97d11c, then re-arm the vertex-buffer draw state (0x97d1c4/0x97d1d0;
+    * the vendor's group id 29, this tree's TU_DRAW_STATE_VB). */
+   tu_cs_emit_pkt4(cs, 0x9313, 1);
+   tu_cs_emit(cs, 0);
+   tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VB, cmd->state.vertex_buffers);
+
    state->aqe_bo = NULL;
+}
+
+void
+tu_mesh_emit_program_state(struct tu_cs *cs, const struct tu_draw_state *state)
+{
+   /* 0x97c5f4/0x97c604: one CP_SET_DRAW_STATE descriptor, GROUP_ID 2,
+    * DIRTY|GMEM|SYSMEM, disabled when the state is empty (0x97c5e8 csel). */
+   const uint32_t flags =
+      CP_SET_DRAW_STATE__0_COUNT(3) |
+      CP_SET_DRAW_STATE__0_GROUP_ID(2) |
+      CP_SET_DRAW_STATE__0_DIRTY |
+      CP_SET_DRAW_STATE__0_GMEM |
+      CP_SET_DRAW_STATE__0_SYSMEM |
+      ((!state->size || !state->iova) ? CP_SET_DRAW_STATE__0_DISABLE : 0);
+
+   tu_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 3);
+   tu_cs_emit(cs, flags);
+   tu_cs_emit_qw(cs, state->iova);
 }
 
 void
