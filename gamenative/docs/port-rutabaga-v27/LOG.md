@@ -56,3 +56,13 @@ on a seqno nothing has signaled yet (`WAIT_BEFORE_SIGNAL`), and that an aux
 command submission lands behind the previous `IOCTL_KGSL_GPU_COMMAND` on the
 same context. A failure there shows up as `EINVAL` plus a lost device, not a
 hang.
+
+## 2026-12-06 · P3 gralloc · commit n/a · build n/a
+
+**No work needed, decision recorded.** `rutabaga-27.0.0` is stock mesa, so
+`u_gralloc_imapper5_api.cpp` is the backend in use and the AIMapper patch that
+exists in the Adreno-Tools-Drivers stack is simply absent here. The refusal in
+the plan stands: `u_gralloc_mapper_runtime_create` (GameHub's, `dlopen("libui.so")`)
+is not portable into an app process and is not ported. Verdict: **keep
+upstream**; nothing to do unless a device session shows IMapper mis-parsing the
+swapchain buffers.
