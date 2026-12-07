@@ -238,3 +238,18 @@ barrier is emitted because each invocation touches only its own slots.
 subgroup size, advertisement, and one numerical test.
 
 **verdict: open** — builds, unadvertised, unverified numerically.
+
+## 2026-12-06 · P5 complete except the numbers · built
+
+`8cbfb8ead17 tu: advertise VK_KHR_cooperative_matrix behind TU_COOPMAT` + `ecd5f27636b` (wiring).
+
+The extension is now reachable but opt-in: with `TU_COOPMAT` unset there is no extension-table entry, no
+feature, and the properties query returns zero; with it set, `tu_GetPhysicalDeviceCooperativeMatrixPropertiesKHR`
+reports the same twelve entries the vendor binary reports. Verified: build clean, the entry point appears
+in the generated dispatch table, and the lowered pass is linked (symbol count 0 -> 3).
+
+**P5 status: code complete, wired, gated, unverified numerically.** The one remaining gate is the
+64x16x64 `muladd` comparison against a CPU reference, deferred because no launch happens before P6.
+
+**verdict: open** — nothing is proven about correctness yet; everything is proven to build and to be
+reachable only when deliberately enabled.

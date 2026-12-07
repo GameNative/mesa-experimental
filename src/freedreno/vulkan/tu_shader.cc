@@ -3724,6 +3724,17 @@ tu_shader_create(struct tu_device *dev,
 
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
 
+   /* Cooperative matrices become shared-memory arrays, so this has to run
+    * before ir3 finalizes the shader.
+    */
+   if (nir->info.stage == MESA_SHADER_COMPUTE &&
+       nir->info.cs.has_cooperative_matrix) {
+      const unsigned subgroup_size =
+         dev->physical_device->info->threadsize_base *
+         (dev->physical_device->expose_double_threadsize ? 2 : 1);
+      NIR_PASS(_, nir, tu_nir_lower_cooperative_matrix, subgroup_size);
+   }
+
    struct ir3_shader_nir_options nir_options;
    init_ir3_nir_options(&nir_options, key);
 

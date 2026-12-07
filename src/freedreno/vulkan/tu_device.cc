@@ -10,6 +10,8 @@
 #include "tu_device.h"
 #include "tu_copy_memory_indirect_spv.h"
 
+#include <stdlib.h>
+
 #ifdef MAJOR_IN_MKDEV
 #include <sys/mkdev.h>
 #endif
@@ -230,6 +232,7 @@ get_device_extensions(const struct tu_physical_device *device,
       .KHR_buffer_device_address = true,
       .KHR_calibrated_timestamps = has_calibrated_timestamps,
       .KHR_compute_shader_derivatives = true,
+      .KHR_cooperative_matrix = getenv("TU_COOPMAT") != NULL,
       .KHR_copy_commands2 = true,
       .KHR_copy_memory_indirect = true,
       .KHR_create_renderpass2 = true,
@@ -882,6 +885,13 @@ tu_get_features(struct tu_physical_device *pdevice,
    features->robustBufferAccess2 = true;
    features->robustImageAccess2 = true;
    features->nullDescriptor = true;
+
+   /* VK_KHR_cooperative_matrix
+    *
+    * Only advertise this when explicitly opted in via the environment, as
+    * the lowering is not yet exercised (or validated) by default.
+    */
+   features->cooperativeMatrix = getenv("TU_COOPMAT") != NULL;
 
    /* VK_EXT_shader_atomic_float */
    features->shaderBufferFloat32Atomics = true;
@@ -2273,6 +2283,63 @@ tu_GetPhysicalDeviceFragmentShadingRatesKHR(
    append_rate(1, 1, ~0);
 
 #undef append_rate
+
+   return vk_outarray_status(&out);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+tu_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
+   VkPhysicalDevice physicalDevice,
+   uint32_t *pPropertyCount,
+   VkCooperativeMatrixPropertiesKHR *pProperties)
+{
+   VK_FROM_HANDLE(tu_physical_device, physical_device, physicalDevice);
+   VK_OUTARRAY_MAKE_TYPED(VkCooperativeMatrixPropertiesKHR, out,
+                          pProperties, pPropertyCount);
+
+   /* Nothing is advertised unless the driver was explicitly opted in. */
+   if (getenv("TU_COOPMAT") == NULL ||
+       !physical_device->vk.supported_extensions.KHR_cooperative_matrix)
+      return vk_outarray_status(&out);
+
+   static const struct {
+      VkComponentTypeKHR a, b, c, result;
+      uint32_t k;
+      VkBool32 saturating;
+   } rows[] = {
+      { VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR,
+        VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR,
+        16, VK_FALSE },
+      { VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR,
+        VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR,
+        8, VK_FALSE },
+      { VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT8_KHR,
+        VK_COMPONENT_TYPE_SINT32_KHR, VK_COMPONENT_TYPE_SINT32_KHR,
+        32, VK_TRUE },
+      { VK_COMPONENT_TYPE_UINT8_KHR, VK_COMPONENT_TYPE_UINT8_KHR,
+        VK_COMPONENT_TYPE_SINT32_KHR, VK_COMPONENT_TYPE_SINT32_KHR,
+        32, VK_FALSE },
+   };
+
+   for (unsigned r = 0; r < ARRAY_SIZE(rows); r++) {
+      for (unsigned n = 64; n >= 16; n /= 2) {
+         vk_outarray_append_typed(VkCooperativeMatrixPropertiesKHR, &out, props) {
+            *props = (VkCooperativeMatrixPropertiesKHR) {
+               .sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR,
+               .pNext = NULL,
+               .MSize = 64,
+               .NSize = n,
+               .KSize = rows[r].k,
+               .AType = rows[r].a,
+               .BType = rows[r].b,
+               .CType = rows[r].c,
+               .ResultType = rows[r].result,
+               .saturatingAccumulation = rows[r].saturating,
+               .scope = VK_SCOPE_SUBGROUP_KHR,
+            };
+         }
+      }
+   }
 
    return vk_outarray_status(&out);
 }
