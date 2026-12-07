@@ -1,0 +1,10 @@
+#version 460
+
+/* Constant green: the mesh stage is the only geometry, so a green pixel means
+ * the triangle it emitted reached rasterisation. */
+layout(location = 0) out vec4 color;
+
+void main()
+{
+    color = vec4(0.0, 1.0, 0.0, 1.0);
+}
