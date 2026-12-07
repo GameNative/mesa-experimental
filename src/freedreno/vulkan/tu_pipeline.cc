@@ -1215,6 +1215,12 @@ tu6_patch_control_points_size(struct tu_device *dev,
                               const struct tu_program_state *program,
                               uint32_t patch_control_points)
 {
+   /* A mesh pipeline has no tessellation stages at all, and the draw-state
+    * walk still reaches this with tcs == NULL. There is no patch state to
+    * emit without a control shader, so say so here rather than dereference. */
+   if (!tcs || !tcs->variant)
+      return 0;
+
    if (dev->physical_device->info->props.load_shader_consts_via_preamble) {
 #define EMIT_CONST_DWORDS(const_dwords) (6 + const_dwords + 4)
       return EMIT_CONST_DWORDS(4) +
@@ -1237,7 +1243,7 @@ tu6_emit_patch_control_points(struct tu_cs *cs,
                               const struct tu_program_state *program,
                               uint32_t patch_control_points)
 {
-   if (!tcs->variant)
+   if (!tcs || !tcs->variant)
       return;
 
    struct tu_device *dev = cs->device;
@@ -2517,8 +2523,19 @@ tu_emit_program_state(struct tu_cs *sub_cs,
    const struct ir3_shader_variant *gs = variants[MESA_SHADER_GEOMETRY];
    const struct ir3_shader_variant *fs = variants[MESA_SHADER_FRAGMENT];
 
+   /* A mesh pipeline has no vertex stage, and tu6_emit_vpc() treats its `vs`
+    * argument as the producer whose outputs the fragment shader links against:
+    * with no GS or HS it computes `last_shader = vs` and dereferences it
+    * unconditionally (stream_output, the PSIZ/LAYER/CLIP regids). Passing NULL
+    * there is an immediate null dereference at pipeline creation, which is what
+    * the mesh smoke test hit. The mesh variant plays the same role, so hand it
+    * over as the producer.
+    */
+   const struct ir3_shader_variant *vpc_vs =
+      vs ? vs : variants[MESA_SHADER_MESH];
+
    tu_cs_begin_sub_stream(sub_cs, 512, &prog_cs);
-   tu6_emit_vpc<CHIP>(&prog_cs, vs, hs, ds, gs, fs);
+   tu6_emit_vpc<CHIP>(&prog_cs, vpc_vs, hs, ds, gs, fs);
    prog->vpc_state = tu_cs_end_draw_state(sub_cs, &prog_cs);
 
    const struct ir3_shader_variant *last_variant;

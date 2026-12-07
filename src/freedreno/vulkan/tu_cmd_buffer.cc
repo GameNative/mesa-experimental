@@ -8074,11 +8074,19 @@ tu6_const_size(struct tu_cmd_buffer *cmd,
                               load_shader_consts_via_preamble,
                               MESA_SHADER_COMPUTE);
    } else {
-      for (uint32_t type = MESA_SHADER_VERTEX; type <= MESA_SHADER_FRAGMENT; type++)
+      for (uint32_t type = MESA_SHADER_VERTEX; type <= MESA_SHADER_FRAGMENT; type++) {
+         /* A mesh pipeline has no vertex stage, so this walk has to tolerate a
+          * hole: the emit side below reads program->link[], which exists for
+          * every stage, but only the stages that were actually compiled have a
+          * tu_shader and therefore a const_state. */
+         if (!cmd->state.shaders[type])
+            continue;
+
          dwords += tu6_user_consts_size(&cmd->state.shaders[type]->const_state,
                                         ldgk,
                                         load_shader_consts_via_preamble,
                                         static_cast<mesa_shader_stage>(type));
+      }
    }
 
    return dwords;
