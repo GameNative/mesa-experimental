@@ -125,6 +125,38 @@ tu_mesh_output_usage_from_nir(struct tu_mesh_output_usage *usage,
     * variables, which exist before that lowering: 883/885 differ only in the
     * variable's per_primitive bit (D1/D2: emit_store tests it at 0xb97d38).
     */
+   /* The variable walk below only sees anything if this runs before
+    * nir_lower_io(); in this tree it runs after, so the output variables have
+    * already been replaced by the 883/885 store intrinsics and the walk finds
+    * none -- measured on the Odin 3 as "no out variables at all" while
+    * outputs_written was 0x108000001. The two masks nir_lower_io leaves in
+    * nir->info carry the same information, so seed the usage from them first
+    * and let the walk refine the component counts when it does see a variable.
+    */
+   {
+      const uint64_t per_vertex =
+         nir->info.outputs_written & ~nir->info.per_primitive_outputs;
+
+      for (unsigned loc = 0; loc < TU_MESH_OUTPUT_LOCATIONS; loc++) {
+         if (loc == VARYING_SLOT_PRIMITIVE_INDICES)
+            continue;
+
+         const uint64_t bit = UINT64_C(1) << loc;
+         /* PointSize is the one 4-byte builtin; everything else this can see
+          * through the mask is a full 16-byte slot. */
+         const uint8_t comps = loc == VARYING_SLOT_PSIZ ? 1 : 4;
+
+         if (per_vertex & bit) {
+            usage->per_vertex_used[loc] = 1;
+            usage->per_vertex_comps[loc] = comps;
+         }
+         if (nir->info.per_primitive_outputs & bit) {
+            usage->per_primitive_used[loc] = 1;
+            usage->per_primitive_comps[loc] = comps;
+         }
+      }
+   }
+
    nir_foreach_variable_in_shader(var, nir) {
       if (!(var->data.mode & nir_var_shader_out))
          continue;
@@ -791,7 +823,18 @@ tu_mesh_aqe_dispatch_fill(struct tu_mesh_aqe_dispatch *d,
    d->primitive_size =
       ((uint32_t) layout->max_prims * layout->per_primitive_stride) << 13;
 
-   /* Opaque heap-top address (x12, 0x97cf3c); no counterpart in this tree. */
+   /* Opaque heap-top address (x12, 0x97cf3c): the vendor computes
+    *   *(*(cmd[0x1798] + 0x1a80) + 0x1c10) - w10 + 0x1068000
+    * i.e. a device-global heap top minus the per-primitive budget, so this tree
+    * has no counterpart and the field stays zero.
+    *
+    * Bracketed on device rather than guessed: with the packet's other
+    * undecoded fields also zero, sink set to bo + primitive_region_base,
+    * bo + staging_limit and bo + TU_MESH_AQE_BO_SIZE all still fault the CP
+    * (gpufaults +1 each, vkDeviceWaitIdle -> VK_ERROR_DEVICE_LOST). So sink is
+    * not the only load-bearing field, and the packet needs the decode below
+    * before another device run can say anything.
+    */
    d->sink_addr = 0;
 }
 
