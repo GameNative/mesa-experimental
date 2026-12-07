@@ -349,6 +349,13 @@ shader_debug_enabled(mesa_shader_stage type, bool internal)
    case MESA_SHADER_COMPUTE:
    case MESA_SHADER_KERNEL:
       return !!(ir3_shader_debug & IR3_DBG_SHADER_CS);
+   /* There is no IR3_DBG_SHADER_MESH/TASK bit.  Task and mesh are workgroup
+    * stages like compute, so they share the compute bit rather than falling
+    * into assert(0); IR3_DBG_DISASM (handled above) enables them regardless.
+    */
+   case MESA_SHADER_TASK:
+   case MESA_SHADER_MESH:
+      return !!(ir3_shader_debug & IR3_DBG_SHADER_CS);
    default:
       assert(0);
       return false;

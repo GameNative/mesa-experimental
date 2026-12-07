@@ -1785,6 +1785,19 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
 
       mesa_shader_stage stage =
          vk_to_mesa_shader_stage(builder->create_info->pStages[i].stage);
+
+      /* This driver's per-stage arrays are sized MESA_SHADER_STAGES, which
+       * ends at MESA_SHADER_COMPUTE (5): task (6) and mesh (7) are outside it,
+       * so indexing stage_infos[]/keys[]/nir[] with them would write past the
+       * end of all of them.  Refuse at the door for the same reason
+       * tu_compile_shaders() refuses the stage deeper in - ir3 has no mesh/task
+       * stage, no mesh output lowering and no AQE prologue (P6-MESH-DECODE.md
+       * §4/§5/§7) - and keep the refusal a clean, deterministic error rather
+       * than an out-of-bounds stage table.
+       */
+      if (stage >= MESA_SHADER_STAGES)
+         return VK_ERROR_FEATURE_NOT_PRESENT;
+
       stage_infos[stage] = &builder->create_info->pStages[i];
       must_compile = true;
    }

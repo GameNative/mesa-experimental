@@ -148,6 +148,15 @@ build_local_offset(nir_builder *b, struct state *state, nir_def *vertex,
       attr_offset = nir_iadd_imm(b, nir_load_primitive_location_ir3(b, index),
                                  comp * 4);
       break;
+   /* Only reachable through ir3_nir_lower_variant's has_gs/tessellation arm,
+    * which ir3_setup_used_key() no longer sets for mesh/task.  Mesh output
+    * addressing is the AQE-table path (P6-MESH-DECODE.md §7:
+    * mesh_output_address), not this varying-offset arithmetic.
+    */
+   case MESA_SHADER_TASK:
+   case MESA_SHADER_MESH:
+      UNREACHABLE("mesh/task is not lowered through the tess/GS I/O path");
+      break;
    default:
       UNREACHABLE("bad shader stage");
    }
@@ -507,6 +516,13 @@ build_per_vertex_offset(nir_builder *b, struct state *state,
       case MESA_SHADER_TESS_EVAL:
          attr_offset = nir_iadd_imm(b, nir_load_primitive_location_ir3(b, index),
                                     comp);
+         break;
+      /* Same reasoning as build_local_offset(): the has_gs/tessellation arm is
+       * the only caller, and mesh/task no longer set either key field.
+       */
+      case MESA_SHADER_TASK:
+      case MESA_SHADER_MESH:
+         UNREACHABLE("mesh/task is not lowered through the tess I/O path");
          break;
       default:
          UNREACHABLE("bad shader state");

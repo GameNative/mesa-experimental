@@ -461,7 +461,15 @@ ir3_compiler_create(struct fd_device *dev, const struct fd_dev_id *dev_id,
    compiler->nir_options.support_indirect_inputs =
       BITFIELD_BIT(MESA_SHADER_TESS_CTRL) |
       BITFIELD_BIT(MESA_SHADER_TESS_EVAL);
-   compiler->nir_options.support_indirect_outputs = (uint8_t)BITFIELD_MASK(MESA_SHADER_STAGES);
+   /* MESA_SHADER_MESH_STAGES rather than MESA_SHADER_STAGES so that mesh (7)
+   * is covered: gl_MeshVerticesEXT and gl_PrimitiveTriangleIndicesEXT are
+   * arrays indexed by the shader, and leaving the mesh bit clear would make
+   * nir_lower_indirect_derefs_to_if_else_trees explode them into one direct
+   * access per element before any mesh lowering has a chance to handle them.
+   * MESA_SHADER_MESH_STAGES is 8, so the uint8_t mask still fits exactly.
+   */
+   compiler->nir_options.support_indirect_outputs =
+      (uint8_t)BITFIELD_MASK(MESA_SHADER_MESH_STAGES);
    compiler->nir_options.max_offset_shift = ir3_nir_max_offset_shift;
    compiler->nir_options.cb_data = compiler;
 

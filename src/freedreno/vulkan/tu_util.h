@@ -179,6 +179,13 @@ tu6_stage2texsb(mesa_shader_stage stage)
 static inline enum a6xx_state_block
 tu6_stage2shadersb(mesa_shader_stage stage)
 {
+   /* The A6xx state-block enum numbers the five shader blocks contiguously
+    * from SB6_VS_SHADER, so the +stage trick only holds inside the
+    * MESA_SHADER_STAGES range.  Mesh (7) and task (6) have no block at all -
+    * the vendor publishes the AQE pointers through the constant file instead
+    * (P6-MESH-DECODE.md §3/§B2) - so refuse rather than alias a block.
+    */
+   assert(!mesa_shader_stage_is_mesh(stage));
    return (enum a6xx_state_block) (SB6_VS_SHADER + stage);
 }
 

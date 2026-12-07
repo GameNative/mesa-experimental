@@ -5473,6 +5473,18 @@ uses_store_output(struct ir3_shader_variant *so)
    case MESA_SHADER_COMPUTE:
    case MESA_SHADER_KERNEL:
       return false;
+   /* UNREACHABLE while tu refuses a mesh pipeline (tu_compile_shaders, the
+    * TU_MESH guard).  Mesh outputs are not ir3 outputs at all: they are the
+    * per-primitive records the AQE reads out of the metadata buffer
+    * (P6-MESH-DECODE.md §4/§7), and neither that record layout nor the
+    * gl_PrimitiveTriangleIndicesEXT/gl_PrimitiveLineIndicesEXT path is decoded
+    * enough to lower.  So there is no store_output to translate and no output
+    * register file to allocate.
+    */
+   case MESA_SHADER_TASK:
+   case MESA_SHADER_MESH:
+      UNREACHABLE("mesh/task: no ir3 mesh output path (P6 §4/§7)");
+      return false;
    default:
       UNREACHABLE("unknown stage");
    }
@@ -5582,6 +5594,18 @@ emit_instructions(struct ir3_context *ctx)
    case MESA_SHADER_GEOMETRY:
       ctx->gs_header =
          create_sysval_input(ctx, SYSTEM_VALUE_GS_HEADER_IR3, 0x1);
+      break;
+   /* UNREACHABLE while tu refuses a mesh pipeline.  A mesh/task shader starts
+    * with the AQE prologue the vendor emits in lower_mesh_intrinsic
+    * (P6-MESH-DECODE.md §5: the T8 pre-clear then the T10 count store), and its
+    * only sysval-ish inputs are the workgroup id and the mesh output indices -
+    * none of which has an ir3 translation here.  Emitting a normal entry point
+    * instead would produce a shader that runs but writes no metadata, which is
+    * silent corruption rather than a refusal.
+    */
+   case MESA_SHADER_TASK:
+   case MESA_SHADER_MESH:
+      UNREACHABLE("mesh/task: no AQE prologue lowering (P6 §5)");
       break;
    default:
       break;

@@ -265,3 +265,17 @@ in the generated dispatch table, and the lowered pass is linked (symbol count 0 
 
 **verdict: open** — nothing is proven about correctness yet; everything is proven to build and to be
 reachable only when deliberately enabled.
+
+## 2026-12-07 · P6 mesh lowering (output tables, region chain, prepare) · build `—`
+
+**G0 build: pass**, zero warnings; host test `sh src/freedreno/vulkan/tests/run-mesh-output-table-test.sh`
+prints `RESULT: OK` (`mesh: [0]=32 [12]=48 [32]=0 [33]=16` / `task: [0]=16 [12]=32 [32]=0`).
+
+`what:` the AQE output tables are filled from the real selector, the four output arms and the region
+chain are ported, the shared bound grows to `layout->staging_limit`, and the PRIMITIVE_INDICES `<<8`
+lane is taken when `info.view_mask != 0`. The lowering runs **after** `ir3_nir_lower_io()` because that
+pass is what creates `store_per_primitive_output`; running the consumer first fed it raw `store_output`
+with no `driver_location`.
+
+`verdict: open` — no mesh pipeline has run, so the tables are exercised only by the host arithmetic
+test. The two `store_shared` forms have never been through `nir_validate` or ir3.

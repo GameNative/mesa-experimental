@@ -239,6 +239,14 @@ ir3_should_double_threadsize(struct ir3_shader_variant *v, unsigned regs_count)
    }
 
    default:
+      /* A task/mesh shader is a workgroup stage and *can* be launched in
+       * workgroups large enough to profit from a doubled threadsize, but
+       * ir3_get_waves_per_wg()/ir3_shader_compute() only count compute as
+       * workgroup stages today, so the subgroup-size lowering
+       * (ir3_shader_get_subgroup_size()) also assumes a single wavesize for
+       * mesh/task.  The two have to be changed together; until then, keep the
+       * single-wavesize assumption here so the shader and the const file agree.
+       */
       /* On a6xx+, it's impossible to use a doubled wavesize in the geometry
        * stages - the bit doesn't exist. The blob never used it for the VS
        * on earlier gen's anyway.

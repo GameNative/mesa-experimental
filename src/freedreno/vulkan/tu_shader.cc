@@ -6,6 +6,7 @@
 #include "tu_shader.h"
 
 #include <initializer_list>
+#include <stdlib.h>
 
 #include "nir/nir_xfb_info.h"
 #include "spirv/nir_spirv.h"
@@ -22,6 +23,7 @@
 #include "tu_descriptor_set.h"
 #include "tu_device.h"
 #include "tu_lrz.h"
+#include "tu_nir_lower_mesh.h"
 #include "tu_pipeline.h"
 #include "tu_rmv.h"
 #include "tu_sampler.h"
@@ -2179,6 +2181,14 @@ tu6_emit_xs(struct tu_crb &crb,
          case MESA_SHADER_COMPUTE:
             crb.add(A6XX_SP_CS_BASE());
             break;
+         /* No SP_MESH_x / SP_TASK_x base register exists in this tree: the
+          * vendor does not load a mesh/task program through SP_x state at all,
+          * it emits the opcode-0x7a AQE dispatch packet instead
+          * (P6-MESH-DECODE.md §6).  Nothing to zero out here.
+          */
+         case MESA_SHADER_TASK:
+         case MESA_SHADER_MESH:
+            break;
          }
       }
       return;
@@ -2328,6 +2338,18 @@ tu6_emit_xs(struct tu_crb &crb,
       crb.add(A6XX_SP_CS_PVT_MEM_STACK_OFFSET(.offset = pvtmem->per_sp_size));
       if (CHIP >= A7XX)
          crb.add(SP_CS_VGS_CNTL(A7XX, 0));
+      break;
+
+   /* UNREACHABLE while tu refuses a mesh pipeline (tu_compile_shaders, the
+    * TU_MESH guard).  There is no SP_* state block for a mesh or task program:
+    * the vendor launches them with the opcode-0x7a AQE packet and publishes the
+    * metadata tables through constant registers c8/c10/c12, which nothing in
+    * this tree writes yet (P6-MESH-DECODE.md §B2).  Emitting the compute block
+    * here would point the CS at a program the CP never dispatches.
+    */
+   case MESA_SHADER_TASK:
+   case MESA_SHADER_MESH:
+      UNREACHABLE("mesh/task: no SP_x state block or AQE dispatch (P6 §6)");
       break;
 
    default:
@@ -3126,6 +3148,17 @@ tu6_emit_variant(struct tu_cs *cs,
    case MESA_SHADER_FRAGMENT:
       tu6_emit_fs<CHIP>(cs, xs);
       break;
+   /* UNREACHABLE while tu refuses a mesh pipeline.  Everything after this
+    * switch (VPC/varying, primitive-control, AQE dispatch and the c8/c10/c12
+    * constant setup) is absent for mesh/task: the vendor's launch path is
+    * tu_mesh_draw_begin / tu_emit_mesh_dispatch_packet (P6-MESH-DECODE.md §1,
+    * §6), not tu6_emit_variant, and the three AQE base pointers are never
+    * written by the vendor binary at all (§B2).
+    */
+   case MESA_SHADER_TASK:
+   case MESA_SHADER_MESH:
+      UNREACHABLE("mesh/task: AQE dispatch, not tu6_emit_variant (P6 §6)");
+      break;
    default:
       UNREACHABLE("unknown shader stage");
    }
@@ -3509,6 +3542,14 @@ tu_lower_nir(struct tu_device *dev,
    const nir_opt_access_options access_options = {
       .is_vulkan = true,
    };
+
+   /* 0xa0b90c tu_nir_prepare_mesh, i.e. before tu_lower_nir in the vendor's
+    * tu_compile_shaders: a mesh shader's system values are lowered exactly as
+    * a compute shader's, with the flat workgroup index requested. Same
+    * TU_MESH gate as the lowering at the other end of this function. */
+   if (getenv("TU_MESH") != NULL && nir->info.stage == MESA_SHADER_MESH)
+      NIR_PASS(_, nir, tu_nir_prepare_mesh);
+
    NIR_PASS(_, nir, nir_opt_access, &access_options);
 
    bool has_hw_multiview =
@@ -3675,6 +3716,35 @@ tu_lower_nir(struct tu_device *dev,
    }
 
    ir3_nir_lower_io(nir);
+
+   /* VK_EXT_mesh_shader: the AQE metadata lowering, at the vendor's point in
+    * the sequence. tu_nir_lower_mesh() is a *consumer* of the two mesh store
+    * intrinsics: upstream nir_lower_io():emit_store() (0xb97d3c/0xb97d48)
+    * turns a store to an arrayed gl_MeshVerticesEXT / gl_MeshPrimitivesEXT
+    * variable into store_per_vertex_output (885) or
+    * store_per_primitive_output (883) from the variable's metadata alone.
+    * Running it any earlier -- as this tree did, returning above -- fed the
+    * lowering raw store_output and no assigned driver_location, so nothing it
+    * looks for existed. The vendor order in tu_compile_shaders is
+    * nir_lower_io (0xa08d30) -> ... -> tu_nir_lower_mesh (0xa0c25c), i.e.
+    * after I/O lowering, before tu_shader_create.
+    *
+    * The layout is still a local: the vendor keeps it per pipeline, but
+    * nothing in this tree can bind a mesh pipeline yet, so there is no owner
+    * to hand it to. tu_mesh_layout_fill() is the vendor prologue
+    * (0x9ad5e8-0x9ad654), which reads the shader's mesh limits and topology.
+    *
+    * Gated the way the extension is advertised (tu_device.cc).
+    */
+   if (getenv("TU_MESH") != NULL &&
+       (nir->info.stage == MESA_SHADER_MESH ||
+        nir->info.stage == MESA_SHADER_TASK)) {
+      struct tu_mesh_shader_layout mesh_layout;
+
+      tu_mesh_layout_init(&mesh_layout);
+      tu_mesh_layout_fill(&mesh_layout, nir);
+      NIR_PASS(_, nir, tu_nir_lower_mesh, &mesh_layout);
+   }
 
    if (key->emulate_alpha_to_coverage)
       lower_alpha_to_coverage(nir);
@@ -3999,6 +4069,28 @@ tu_compile_shaders(struct tu_device *device,
       tu_lower_nir(device, nir[stage], &keys[stage], &ir3_key, &info[stage]);
 
       stage_feedbacks[stage].duration += os_time_get_nano() - stage_start;
+   }
+
+   /* The mesh/task NIR now exists and has been through tu_lower_nir(), which
+    * for those stages fills the AQE layout and runs tu_nir_lower_mesh(). There
+    * the slice stops: ir3 has no MESA_SHADER_MESH or MESA_SHADER_TASK stage in
+    * this tree. ir3_shader_from_nir() would carry the stage into the variant,
+    * ir3_nir_lower_io_vars_to_temporaries() would treat the mesh outputs as
+    * ordinary shader outputs, and tu6_emit_variant() would reach its
+    * `default: UNREACHABLE("unknown shader stage")`. Refuse cleanly under the
+    * same TU_MESH opt-in instead of aborting deeper in the compiler.
+    *
+    * This is now a backstop rather than the active gate: every array here is
+    * sized MESA_SHADER_STAGES (which ends at MESA_SHADER_COMPUTE), so the stage
+    * cannot even be represented, and tu_pipeline_builder_compile_shaders()
+    * refuses a stage >= MESA_SHADER_STAGES before it can index stage_infos[].
+    * It stays so that growing those arrays cannot silently walk into ir3
+    * without either a working mesh stage or this error.
+    */
+   if (getenv("TU_MESH") != NULL &&
+       (nir[MESA_SHADER_MESH] || nir[MESA_SHADER_TASK])) {
+      result = VK_ERROR_FEATURE_NOT_PRESENT;
+      goto fail;
    }
 
    tu_link_shaders(device, nir, MESA_SHADER_STAGES);

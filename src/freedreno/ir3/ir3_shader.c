@@ -581,6 +581,18 @@ alloc_variant(struct ir3_shader *shader, const struct ir3_shader_key *key,
 
    struct shader_info *info = &shader->nir->info;
    switch (v->type) {
+   case MESA_SHADER_TASK:
+   case MESA_SHADER_MESH:
+      /* TODO(mesh): the variant has no mesh state yet.  It needs the AQE
+       * layout the vendor keeps per pipeline (P6-MESH-DECODE.md §2: record
+       * stride, fmt_class, max_prims, the output-offset tables) plus the
+       * max_vertices/max_prims limits, and ir3_shader_variant has no fields
+       * for either.  Adding them is only meaningful together with the mesh I/O
+       * lowering that consumes them, so nothing is copied here; the stage is
+       * refused in tu before a variant is ever created.
+       */
+      break;
+
    case MESA_SHADER_TESS_CTRL:
    case MESA_SHADER_TESS_EVAL:
       v->tess.primitive_mode = info->tess._primitive_mode;
@@ -841,8 +853,13 @@ ir3_setup_used_key(struct ir3_shader *shader)
    /* When clip/cull distances are natively supported, we only use
     * ucp_enables to determine whether to lower legacy clip planes to
     * gl_ClipDistance.
+    *
+    * mesa_shader_stage_uses_workgroup() is the compute stage plus the mesh/task
+    * pair: none of those have clip planes to lower, and treating mesh/task as
+    * "not compute" here would set ucp_enables = 0xff and drag the vertex-stage
+    * clip lowering into a workgroup shader.
     */
-   if (!mesa_shader_stage_is_compute(info->stage) &&
+   if (!mesa_shader_stage_uses_workgroup(info->stage) &&
        (info->stage != MESA_SHADER_FRAGMENT || !shader->compiler->has_clip_cull))
       key->ucp_enables = 0xff;
 
@@ -871,7 +888,14 @@ ir3_setup_used_key(struct ir3_shader *shader)
        * enabled:
        */
       key->force_dual_color_blend = shader->compiler->options.dual_color_blend_by_location;
-   } else if (mesa_shader_stage_is_compute(info->stage)) {
+   } else if (mesa_shader_stage_uses_workgroup(info->stage)) {
+      /* Compute, and the mesh/task pair.  The mask only says which key bits
+       * this shader depends on; a workgroup stage reads samplers exactly like
+       * compute does.  Falling into the last arm would set key->has_gs and
+       * key->tessellation, which changes both the cache key and the compile
+       * path (has_gs is what turns on the GS-style I/O lowering in
+       * ir3_nir_lower_variant), so it must not happen for mesh/task.
+       */
       key->fastc_srgb = ~0;
       key->fsamples = ~0;
       memset(key->fsampler_swizzles, 0xff, sizeof(key->fsampler_swizzles));

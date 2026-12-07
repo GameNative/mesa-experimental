@@ -1010,6 +1010,17 @@ ir3_shader_stage(struct ir3_shader_variant *v)
    case MESA_SHADER_COMPUTE:
    case MESA_SHADER_KERNEL:
       return "CL";
+   /* Named so that a disassembly of a mesh/task variant produced by a
+    * debugging harness is attributed to the right stage.  Nothing in the tree
+    * compiles one yet: tu refuses a mesh pipeline before ir3 is reached (see
+    * the TU_MESH guard in tu_compile_shaders), because there is no ir3
+    * lowering for gl_MeshVerticesEXT / gl_PrimitiveTriangleIndicesEXT nor for
+    * the AQE prologue (P6-MESH-DECODE.md §3/§7).
+    */
+   case MESA_SHADER_TASK:
+      return "TASK";
+   case MESA_SHADER_MESH:
+      return "MESH";
    default:
       UNREACHABLE("invalid type");
       return NULL;
