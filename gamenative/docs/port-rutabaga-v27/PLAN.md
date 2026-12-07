@@ -6,8 +6,9 @@
 
 # Porting Rutabaga's vendor feature set onto Mesa 27.0.0 (HEAD)
 
-> **Status:** the task list. What has landed and what each gate measured is `LOG.md`; the
-> current state -- artifact hashes, settled facts, open items -- is `HANDOFF.md`.
+> **Status:** executed through P6; code complete, device validation open. The plan is kept as
+> written (it is the task list), so read `HANDOFF.md` for what is settled and what is still a guess:
+> `HANDOFF.md` records the artifact hashes and the four P6 items only hardware can settle.
 >
 > **For Hermes:** when executing, use one commit per task, and do not build — the user builds.
 > Gates are commands he runs, recorded here so each result is attributable.

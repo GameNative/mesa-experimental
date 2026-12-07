@@ -892,14 +892,17 @@ kgsl_timeline_query(struct tu_device *device, uint32_t id, uint64_t *value)
    return VK_SUCCESS;
 }
 
-/* IOCTL_KGSL_TIMELINE_WAIT takes a relative timespec and rejects a negative
- * one, so "wait forever" is spelled as a timeout no session will reach.
+/* IOCTL_KGSL_TIMELINE_WAIT takes a relative timespec. "Forever" is spelled the
+ * way the vendor driver spells it (0xa1ef10): tv_sec = INT64_MAX, tv_nsec = 0.
+ * A finite one much smaller than that is rejected by this kernel with EBUSY
+ * instead of blocking -- 34 years (what this used to write) is enough to fail,
+ * which turned every vkWaitSemaphores(~0ull) into VK_ERROR_UNKNOWN.
  */
 static void
 kgsl_timeline_timeout(uint64_t abs_timeout_ns, __s64 *tv_sec, __s64 *tv_nsec)
 {
    if (abs_timeout_ns >= INT64_MAX) {
-      *tv_sec = 1LL << 30;
+      *tv_sec = INT64_MAX;
       *tv_nsec = 0;
       return;
    }
@@ -976,14 +979,36 @@ vk_kgsl_timeline_wait(struct vk_device *_device,
 
    kgsl_timeline_timeout(abs_timeout_ns, &req.tv_sec, &req.tv_nsec);
 
-   if (safe_ioctl(device->fd, IOCTL_KGSL_TIMELINE_WAIT, &req)) {
-      const int error = errno;
-      if (error == ETIME || error == ETIMEDOUT)
-         return VK_TIMEOUT;
-      return kgsl_sync_error(device, "timeline wait", error);
-   }
+   /* Error mapping copied from the vendor (0xa1eee4-0xa1ef8c):
+    *   EINTR   -> retry with the same timeout
+    *   EAGAIN  -> recompute the timeout and retry
+    *   EBUSY   -> VK_TIMEOUT: this kernel reports an expired or not-yet-ready
+    *              non-blocking wait as EBUSY, not ETIMEDOUT
+    *   ETIMEDOUT -> VK_TIMEOUT
+    *   anything else -> the device is gone
+    * Note safe_ioctl() already retries EINTR/EAGAIN, so it must not be used
+    * here: it would spin on EAGAIN without recomputing, and it hides the
+    * EBUSY the mapping depends on.
+    */
+   for (;;) {
+      if (ioctl(device->fd, IOCTL_KGSL_TIMELINE_WAIT, &req) == 0)
+         return VK_SUCCESS;
 
-   return VK_SUCCESS;
+      switch (errno) {
+      case EINTR:
+         continue;
+      case EAGAIN:
+         kgsl_timeline_timeout(abs_timeout_ns, &req.tv_sec, &req.tv_nsec);
+         continue;
+      case EBUSY:
+      case ETIMEDOUT:
+      case ETIME:
+         return VK_TIMEOUT;
+      default:
+         return vk_device_set_lost(&device->vk,
+                                   "KGSL timeline wait failed: %m");
+      }
+   }
 }
 
 static const struct vk_sync_type vk_kgsl_timeline_type = {
@@ -1674,7 +1699,7 @@ kgsl_wait_syncs_init(struct tu_device *device,
 static VkResult
 kgsl_signal_timelines_gpu(struct tu_queue *queue,
                           struct kgsl_timeline_val *vals, uint32_t count,
-                          uint32_t *timestamp)
+                          uint32_t timestamp)
 {
    struct kgsl_gpu_aux_command_timeline timeline = {
       .timelines = reinterpret_cast<uintptr_t>(vals),
@@ -1688,21 +1713,47 @@ kgsl_signal_timelines_gpu(struct tu_queue *queue,
       .type = KGSL_GPU_AUX_COMMAND_TIMELINE,
    };
 
+   /* Ordered in the queue in principle: the aux command is retired in the
+    * dispatcher in submission order.  On this hardware that has not held up --
+    * with native timelines on, Nidhogg and Dave the Diver both faulted the CP
+    * at 0x4C18000 (the BV ib1 of an earlier submission) and lost the device,
+    * with or without the SYNC + timestamp syncpoint below.  SYNC is what the
+    * uapi says is required to attach sync objects at all, and this kernel
+    * rejects it without one (EINVAL), so the two go together; the whole path
+    * is opt-in behind TU_NATIVE_TIMELINE until the ordering is proven.
+    */
+   struct kgsl_cmd_syncpoint_timestamp ts = {
+      .context_id = queue->msm_queue_id,
+      .timestamp = timestamp,
+   };
+   struct kgsl_command_syncpoint sync = {
+      .type = KGSL_CMD_SYNCPOINT_TYPE_TIMESTAMP,
+      .priv = reinterpret_cast<uintptr_t>(&ts),
+      .size = sizeof(ts),
+   };
+
    struct kgsl_gpu_aux_command req = {
-      .flags = KGSL_GPU_AUX_COMMAND_TIMELINE,
+      .flags = KGSL_GPU_AUX_COMMAND_TIMELINE | KGSL_GPU_AUX_COMMAND_SYNC,
       .cmdlist = reinterpret_cast<uintptr_t>(&aux),
       .cmdsize = sizeof(aux),
       .numcmds = 1,
+      .synclist = reinterpret_cast<uintptr_t>(&sync),
+      .syncsize = sizeof(sync),
+      .numsyncs = 1,
       .context_id = queue->msm_queue_id,
    };
 
-   if (safe_ioctl(queue->device->physical_device->local_fd,
-                  IOCTL_KGSL_GPU_AUX_COMMAND, &req))
+   int ret;
+   do {
+      ret = ioctl(queue->device->physical_device->local_fd,
+                  IOCTL_KGSL_GPU_AUX_COMMAND, &req);
+   } while (ret == -1 && (errno == EINTR || errno == EAGAIN));
+
+   if (ret)
       return vk_device_set_lost(&queue->device->vk,
                                 "timeline signal submit failed: %s\n",
                                 strerror(errno));
 
-   *timestamp = req.timestamp;
    return VK_SUCCESS;
 }
 
@@ -2176,12 +2227,18 @@ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
       signal_sync->timestamp = timestamp;
    }
 
-   /* A timeline signal is a second submission on the same context, so it runs
-    * after the commands above without needing a syncpoint of its own.
+   /* A timeline signal is a separate aux submission on the same context; it
+    * carries its own timestamp syncpoint so the kernel retires it only once
+    * the commands above have retired (see kgsl_signal_timelines_gpu()).
     */
    if (timeline_signal_count != 0) {
+      /* The queue fence stays the *command* submit's timestamp: it is what
+       * gates BO reuse, and the aux command's timestamp is not a safe stand-in
+       * for "the GPU commands retired". Taking it made the driver free BOs the
+       * CP was still reading (kgsl: "premature free ... was already freed by
+       * pid <us>" at a CP fetch, then device lost). */
       result = kgsl_signal_timelines_gpu(queue, timeline_signals,
-                                         timeline_signal_count, &timestamp);
+                                         timeline_signal_count, timestamp);
       if (result != VK_SUCCESS)
          goto fail_submit;
    }
@@ -2555,11 +2612,21 @@ tu_knl_kgsl_load(struct tu_instance *instance, int fd)
    
    device->timeline_type = vk_sync_timeline_get_type(&vk_kgsl_sync_type);
 
-   /* Prefer the kernel's own timelines: a 64-bit value waited on and signaled
-    * without an fd in either direction.  The generic wrapper over the binary
-    * syncobj type stays the fallback for a kernel that cannot create one. */
+   /* The kernel's own timelines would remove an fd from both directions of
+    * every timeline semaphore, but the signal half is not trustworthy on this
+    * hardware yet: with it enabled, two unrelated games faulted the CP within
+    * seconds of starting -- "CP BV opcode error | opcode=0x70970001" with
+    * BV ib1 = 0x4C18000, or a page fault at that same address reported as
+    * "premature free" -- and then lost the device, while the same driver with
+    * the syncobj path runs both.  The aux command documents itself as retired
+    * in the dispatcher in queue order, so a signal can be reached before the
+    * commands it covers have retired, which is a premature free by another
+    * route; the timestamp syncpoint that was meant to hold it back does not
+    * appear to.  Not worth a faulting driver: opt in with TU_NATIVE_TIMELINE.
+    */
    device->sync_types[0] = &vk_kgsl_sync_type;
-   device->sync_types[1] = kgsl_native_timeline_supported(fd) ?
+   device->sync_types[1] = (debug_get_bool_option("TU_NATIVE_TIMELINE", false) &&
+                            kgsl_native_timeline_supported(fd)) ?
                               &vk_kgsl_timeline_type :
                               &device->timeline_type.sync;
    device->sync_types[2] = NULL;

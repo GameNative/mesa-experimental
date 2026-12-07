@@ -29,3 +29,7 @@ rather than how the tree works:
 Provenance: these files were copied verbatim from
 `Adreno-Tools-Drivers` at `79b3da9` (2026-12-07). The ADT history before that
 point is the only record of how the decode was arrived at.
+
+A note on the commit hashes quoted in these files: they are from before this
+branch's history was folded into eleven commits. `HISTORY.md` maps each one to
+the commit that now carries it.

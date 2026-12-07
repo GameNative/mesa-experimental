@@ -235,6 +235,52 @@ the target family — with `app.gamenative` installed. Plan: env-gated advertise
 
 **verdict: open** — 14/16 lowered and built; reduces, advertisement and device numbers outstanding.
 
+## 2026-12-06 · device check setup · two GPUs, one finding
+
+| device | SoC | GPU | family | SDK |
+|---|---|---|---|---|
+| AYN Odin 3 | `sun` / SM8750 (CQ8725S) | Adreno 830 | A8XX | 35 |
+| Retroid Pocket Nova | `kalama` / QCS8550 | Adreno 740v2 | A7XX | 33 |
+
+Both are on wireless adb. The driver **loads** on both (pushed to `/data/local/tmp`, `dlopen`
+succeeds, all `NEEDED` libraries resolve).
+
+**Finding: these builds export no ICD entry point.** A dlopen probe for
+`vk_icdGetInstanceProcAddr` / `vkGetInstanceProcAddr` fails on our `libvulkan_freedreno.so` *and* on
+the shipping rutabaga binary — so it is the shape of the Android build, not a regression in our tree.
+Consequence: the "direct ICD harness" is not a viable cheap path; a functional device check has to go
+through AdrenoTools/GameNative, which is what loads these drivers in practice.
+
+**verdict: open** — driver file verified to load on both GPUs; no functional dispatch yet, and P5
+remains unadvertised.
+
+## 2026-12-06 · installed-driver comparison (no launches)
+
+Readable without root: GameNative is debuggable, so `run-as app.gamenative` lists and reads
+`files/contents/adrenotools/<name>/libvulkan_freedreno.so` on both devices.
+
+| device | installed drivers (md5) |
+|---|---|
+| Odin 3 (Adreno 830) | `GN-Turnip_v27.0.0-R2` `08dd3bac…`, `GN-Turnip-Rutabaga-26.3-baseline` `5cb1a8a1…`, plus six Gen8/A8XX v25–v26 builds and `turnip_v26.0.0_R8` |
+| Pocket Nova (Adreno 740v2) | `Turnip v26.2.0 R4` `0c61d67b…`, `v26.3.0-R5` `15382fed…`, `v26.3.0-R6` `9a5f7106…` — **no v27 build at all** |
+
+Control that the comparison is meaningful: `files/gamescope/lib/libvulkan_freedreno.so` is
+byte-identical on both devices (`4a5d8324…`).
+
+Provenance of the installed v27 build, from its own strings and sections:
+
+```
+GN-Turnip_v27.0.0-R2   27.0.0-devel (git-55823cb5a4)   8 436 592 B   .text 0x3ea8b8
+our tree (HEAD)        27.0.0-devel (git-95db2ce5b7)  66 906 584 B   .text 0x3ec910
+```
+
+`.text` differs by **+7 256 bytes**, which is the five P5 commits and nothing else — so the installed
+R2 and the working tree differ only by the work under test. (Byte identity is not expected: R2 is
+stripped, ours is not.)
+
+**verdict: open** — provenance and delta confirmed on both devices without launching anything;
+functional behaviour still unexercised, P5 still unadvertised.
+
 ## 2026-12-06 · P5 commit 12 (tensor load/store) · built
 
 `9ccf5ba2cff tu: cmat tensor load and store` — the last code gap. Tensor addressing is the shared
@@ -292,3 +338,19 @@ and `VPC_UNKNOWN_CNTL` cleared at draw end with `TU_DRAW_STATE_VB` re-armed.
 
 `verdict: open` — this is the first commit that can reach hardware, and no title has run with
 `TU_MESH=1`.
+
+## 2026-12-07 · P1 timelines on device · three fixes, then opt-in
+
+**G0 build: pass** for each; zero warnings.
+
+| # | what the device said | fix |
+|---|---|---|
+| 1 | Hades II: gamescope aborted in `vulkan_init` on `vkWaitSemaphores(~0ull) == VK_ERROR_UNKNOWN` | `tv_sec = INT64_MAX` for "forever"; `EBUSY`/`ETIMEDOUT` → `VK_TIMEOUT`, `EINTR` retried, `EAGAIN` recomputes |
+| 2 | Nidhogg: 60 page faults at `0x4C10000-0x4C10280`, "premature free … was already freed by pid N", device lost; with native timelines off it plays | aux signal gets `SYNC` + a timestamp syncpoint (`EINVAL` without one, measured); the queue fence stays at the *command* timestamp |
+| 3 | Nidhogg, then Dave the Diver, still faulted at `0x4C18000` (BV `ib1` of an earlier submission); Dave also logged `CP BV opcode error \| opcode=0x70970001` | not fixed — the uapi retires an aux command "in the dispatcher" in queue order, so it can be reached before the ringbuffer drains what it covers. Native timelines are now opt-in (`TU_NATIVE_TIMELINE`) |
+
+Probe `vkprobe9` on the shipped build: infinite wait satisfied 500 ms late → `0` in 505 ms;
+unsignalled poll → `VK_TIMEOUT`; submit ioctl sub-millisecond.
+
+`verdict: revert-by-default` — the wait fix stays for the syncobj path; the native signal path is behind
+an environment variable until the retirement ordering is proven.
