@@ -13,3 +13,46 @@ verdict: keep | revert | open
 ```
 
 ---
+
+## 2026-12-06 · P1 kgsl native timelines · commit `6c793fdf5b8` · build `—`
+
+**G0 build: pass.** Built in-tree from `rutabaga-27.0.0` with
+`gamenative/build-v27-android.sh` (meson cross aarch64 + NDK r29, `MESA_SYM=1`):
+`libvulkan_freedreno.so`, 66 663 552 B, no warnings from the new code after one
+round of fixes (see below).
+
+**G1 symbols: pass.** The built `.so` carries exactly the symbols the reference
+driver has for this feature:
+
+```
+kgsl_native_timeline_supported(int)
+kgsl_signal_timelines_cpu(tu_device*, kgsl_timeline_val*, unsigned)
+kgsl_wait_syncs_init(tu_device*, vk_sync_wait const*, unsigned, kgsl_timeline_val*, kgsl_wait_syncs*)
+vk_kgsl_timeline_{init,finish,signal,get_value,wait}
+vk_kgsl_timeline_type
+```
+
+`kgsl_wait_syncs_init` is one parameter wider than rutabaga's: theirs writes
+into a caller-owned array we do not have a symbol for, ours takes the scratch
+space explicitly.
+
+**G0 notes.** Two compile failures on the first pass, both fixed in the same
+commit: the uapi struct's timeout fields are `__s64` (`long long` on aarch64),
+not `int64_t` (`long`), and the signals scratch space had to move above
+`fail_submit` because a `goto` may not jump over an initialisation in C++.
+
+**G2 device: not run.** Nothing has exercised the submit path yet.
+
+**verdict: open** — pending one session. What to look at, in order:
+
+1. device creation succeeds at all (the timeline type has to be registered as
+   `sync_types[1]`),
+2. the title reaches gameplay,
+3. `ls /proc/<pid>/fd | wc -l` at a fixed game state against the previous
+   build — every timeline wait used to import a sync_file.
+
+The two kernel-behaviour assumptions to falsify first: that a syncpoint may wait
+on a seqno nothing has signaled yet (`WAIT_BEFORE_SIGNAL`), and that an aux
+command submission lands behind the previous `IOCTL_KGSL_GPU_COMMAND` on the
+same context. A failure there shows up as `EINVAL` plus a lost device, not a
+hang.
