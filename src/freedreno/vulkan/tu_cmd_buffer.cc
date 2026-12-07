@@ -10543,6 +10543,67 @@ TU_GENX(tu_CmdDispatchBase);
 
 template <chip CHIP>
 VKAPI_ATTR void VKAPI_CALL
+tu_CmdCopyMemoryIndirectKHR(VkCommandBuffer commandBuffer,
+                            const VkCopyMemoryIndirectInfoKHR *pCopyMemoryIndirectInfo)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+
+   const uint32_t copy_count = pCopyMemoryIndirectInfo->copyCount;
+   if (copy_count == 0)
+      return;
+
+   struct tu_device *device = cmd->device;
+   VK_FROM_HANDLE(tu_pipeline, pipeline, device->copy_memory_indirect_pipeline);
+
+   /* A copy command must leave the compute state the application bound
+    * untouched, so everything this touches is saved and put back.
+    */
+   struct tu_shader *saved_shader = cmd->state.shaders[MESA_SHADER_COMPUTE];
+   struct tu_draw_state saved_load_state = cmd->state.compute_load_state;
+   const struct {
+      uint64_t cmd_addr;
+      uint32_t count;
+      uint32_t stride;
+   } params = {
+      .cmd_addr = pCopyMemoryIndirectInfo->copyAddressRange.address,
+      .count = copy_count,
+      .stride = static_cast<uint32_t>(pCopyMemoryIndirectInfo->copyAddressRange.stride),
+   };
+   uint32_t saved_push_constants[sizeof(params) / sizeof(uint32_t)];
+   memcpy(saved_push_constants, cmd->push_constants, sizeof(params));
+
+   cmd->state.shaders[MESA_SHADER_COMPUTE] =
+      pipeline->shaders[MESA_SHADER_COMPUTE];
+   tu_cs_emit_state_ib(&cmd->cs,
+                       pipeline->shaders[MESA_SHADER_COMPUTE]->state);
+   cmd->state.compute_load_state = pipeline->load_state;
+
+   memcpy(cmd->push_constants, &params, sizeof(params));
+   cmd->state.dirty |= TU_CMD_DIRTY_SHADER_CONSTS;
+
+   struct tu_dispatch_info info = {};
+   info.blocks[0] = copy_count;
+   info.blocks[1] = 1;
+   info.blocks[2] = 1;
+   TU_CALLX(device, tu_dispatch)(cmd, &info);
+
+   /* The copies were written through addresses taken from the command list,
+    * so make them visible to whatever executes next.
+    */
+   cmd->state.cache.flush_bits |=
+      TU_CMD_FLAG_ALL_CLEAN | TU_CMD_FLAG_ALL_INVALIDATE;
+
+   memcpy(cmd->push_constants, saved_push_constants, sizeof(params));
+   cmd->state.dirty |= TU_CMD_DIRTY_SHADER_CONSTS;
+   cmd->state.shaders[MESA_SHADER_COMPUTE] = saved_shader;
+   cmd->state.compute_load_state = saved_load_state;
+   if (saved_shader)
+      tu_cs_emit_state_ib(&cmd->cs, saved_shader->state);
+}
+TU_GENX(tu_CmdCopyMemoryIndirectKHR);
+
+template <chip CHIP>
+VKAPI_ATTR void VKAPI_CALL
 tu_CmdDispatchIndirect(VkCommandBuffer commandBuffer,
                        VkBuffer _buffer,
                        VkDeviceSize offset)

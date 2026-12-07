@@ -1,0 +1,41 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform Params {
+   uint64_t cmd_addr;
+   uint     count;
+   uint     stride;
+} pc;
+
+struct IndirectCmd {
+   uint64_t src;
+   uint64_t dst;
+   uint64_t size;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer CmdList {
+   IndirectCmd cmds[];
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words {
+   uint words[];
+};
+
+void main()
+{
+   uint idx = gl_WorkGroupID.x;
+   if (idx >= pc.count)
+      return;
+
+   IndirectCmd c = CmdList(pc.cmd_addr + uint64_t(idx) * uint64_t(pc.stride)).cmds[0];
+
+   /* The indirect copy commands are 4-byte aligned and their sizes are
+    * multiples of 4, so a dword walk covers them exactly.
+    */
+   uint words = uint(c.size >> 2);
+   for (uint i = gl_LocalInvocationIndex; i < words; i += 64u)
+      Words(c.dst).words[i] = Words(c.src).words[i];
+}

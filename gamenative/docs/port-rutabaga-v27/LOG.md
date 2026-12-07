@@ -66,3 +66,29 @@ the plan stands: `u_gralloc_mapper_runtime_create` (GameHub's, `dlopen("libui.so
 is not portable into an app process and is not ported. Verdict: **keep
 upstream**; nothing to do unless a device session shows IMapper mis-parsing the
 swapchain buffers.
+
+## 2026-12-06 · P2 VK_KHR_copy_memory_indirect · commit `2e2b6230797` · build `809a2aa4…`
+
+**G0 build: pass.** In-tree build, 0 warnings after four compile rounds (wrong struct field names in the
+info record, `VkDevice` vs `struct vk_device *` in the dispatch table, and the pipeline fields landing in
+`tu_physical_device` instead of `tu_device`).
+
+**G1 symbols: pass**, and they match the shape of every other command entrypoint:
+
+```
+tu_CmdCopyMemoryIndirectKHR<(chip)6|7|8>      present
+tu_CmdCopyMemoryToImageIndirectKHR<(chip)*>   absent, by design
+tu_copy_memory_indirect_init / _finish        device-owned pipeline
+tu_copy_memory_indirect_spv                   646 words (2 584 B of SPIR-V)
+```
+
+`tu_CmdCopyMemoryIndirectKHR` itself is `U` in the final ELF, exactly like `tu_CmdCopyBuffer2` — the
+non-template dispatcher is resolved by the generated entrypoint table, so that is the expected shape and
+not a missing implementation.
+
+**G2 device: not run.**
+
+**verdict: open.** Two things to watch on a session: the dispatch saves and restores compute state
+(shader, load state, 16 bytes of push constants) and a copy command is not supposed to disturb the
+application's binding; and the shader is walked with 4-byte granularity, which assumes the spec's
+alignment rule holds for the title's command buffers.

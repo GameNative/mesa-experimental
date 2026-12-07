@@ -323,6 +323,12 @@ struct tu_device
    /* Backup in-memory cache to be used if the app doesn't provide one */
    struct vk_pipeline_cache *mem_cache;
 
+   /* Internal pipeline behind VK_KHR_copy_memory_indirect: the copy commands
+    * live in device memory, so they are executed by a compute shader.
+    */
+   VkPipeline copy_memory_indirect_pipeline;
+   VkPipelineLayout copy_memory_indirect_layout;
+
    struct vk_meta_device meta;
 
    struct nir_shader *float32_shader;

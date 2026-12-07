@@ -8,6 +8,7 @@
  */
 
 #include "tu_device.h"
+#include "tu_copy_memory_indirect_spv.h"
 
 #ifdef MAJOR_IN_MKDEV
 #include <sys/mkdev.h>
@@ -230,6 +231,7 @@ get_device_extensions(const struct tu_physical_device *device,
       .KHR_calibrated_timestamps = has_calibrated_timestamps,
       .KHR_compute_shader_derivatives = true,
       .KHR_copy_commands2 = true,
+      .KHR_copy_memory_indirect = true,
       .KHR_create_renderpass2 = true,
       .KHR_dedicated_allocation = true,
       .KHR_deferred_host_operations = true,
@@ -866,6 +868,10 @@ tu_get_features(struct tu_physical_device *pdevice,
    features->rasterizationOrderDepthAttachmentAccess = true;
    features->rasterizationOrderStencilAttachmentAccess = true;
 
+   /* VK_KHR_copy_memory_indirect */
+   features->indirectMemoryCopy = true;
+   features->indirectMemoryToImageCopy = false;
+
    /* VK_KHR_ray_query */
    features->rayQuery = true;
 
@@ -1201,6 +1207,9 @@ static void
 tu_get_properties(struct tu_physical_device *pdevice,
                   struct vk_properties *props)
 {
+   /* VK_KHR_copy_memory_indirect runs as a compute dispatch. */
+   props->supportedQueues = VK_QUEUE_COMPUTE_BIT;
+
    /* Limits */
    props->maxImageDimension1D = (1 << 14);
    props->maxImageDimension2D = (1 << 14);
@@ -2867,6 +2876,70 @@ tu_device_destroy_mutexes(struct tu_device *device)
    }
 }
 
+/* VK_KHR_copy_memory_indirect runs on the GPU: the command list is device
+ * memory, so the copies are executed by a compute shader that walks it.  The
+ * indirect commands are 4-byte aligned with 4-byte-multiple sizes, which is why
+ * the shader copies dwords.
+ */
+static VkResult
+tu_copy_memory_indirect_init(struct tu_device *device)
+{
+   const VkShaderModuleCreateInfo module_info = {
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+      .codeSize = sizeof(tu_copy_memory_indirect_spv),
+      .pCode = tu_copy_memory_indirect_spv,
+   };
+   VkShaderModule module;
+   VkResult result = device->vk.dispatch_table.CreateShaderModule(
+      tu_device_to_handle(device), &module_info, NULL, &module);
+   if (result != VK_SUCCESS)
+      return result;
+
+   const VkPushConstantRange range = {
+      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      .offset = 0,
+      .size = sizeof(uint64_t) + 2 * sizeof(uint32_t),
+   };
+   const VkPipelineLayoutCreateInfo layout_info = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+      .pushConstantRangeCount = 1,
+      .pPushConstantRanges = &range,
+   };
+   result = device->vk.dispatch_table.CreatePipelineLayout(
+      tu_device_to_handle(device), &layout_info, NULL, &device->copy_memory_indirect_layout);
+   if (result != VK_SUCCESS) {
+      device->vk.dispatch_table.DestroyShaderModule(tu_device_to_handle(device), module, NULL);
+      return result;
+   }
+
+   const VkComputePipelineCreateInfo pipeline_info = {
+      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+      .stage = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+         .module = module,
+         .pName = "main",
+      },
+      .layout = device->copy_memory_indirect_layout,
+   };
+   result = device->vk.dispatch_table.CreateComputePipelines(
+      tu_device_to_handle(device), vk_pipeline_cache_to_handle(device->mem_cache), 1,
+      &pipeline_info, NULL, &device->copy_memory_indirect_pipeline);
+   device->vk.dispatch_table.DestroyShaderModule(tu_device_to_handle(device), module, NULL);
+   return result;
+}
+
+static void
+tu_copy_memory_indirect_finish(struct tu_device *device)
+{
+   if (device->copy_memory_indirect_pipeline != VK_NULL_HANDLE)
+      device->vk.dispatch_table.DestroyPipeline(
+         tu_device_to_handle(device), device->copy_memory_indirect_pipeline, NULL);
+   if (device->copy_memory_indirect_layout != VK_NULL_HANDLE)
+      device->vk.dispatch_table.DestroyPipelineLayout(
+         tu_device_to_handle(device), device->copy_memory_indirect_layout, NULL);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 tu_CreateDevice(VkPhysicalDevice physicalDevice,
                 const VkDeviceCreateInfo *pCreateInfo,
@@ -3201,6 +3274,13 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
       goto fail_pipeline_cache;
    }
 
+   result = tu_copy_memory_indirect_init(device);
+   if (result != VK_SUCCESS) {
+      vk_startup_errorf(device->instance, result,
+                        "copy memory indirect pipeline");
+      goto fail_copy_memory_indirect;
+   }
+
    tu_cs_init(&device->sub_cs, device, TU_CS_MODE_SUB_STREAM, 1024, "device sub cs");
 
    if (device->vk.enabled_features.performanceCounterQueryPools) {
@@ -3341,6 +3421,8 @@ fail_perfcntrs_pass_entries_alloc:
    tu_cs_finish(&device->perfcntrs_pass_cs);
    tu_cs_finish(&device->sub_cs);
    vk_pipeline_cache_destroy(device->mem_cache, &device->vk.alloc);
+fail_copy_memory_indirect:
+   tu_copy_memory_indirect_finish(device);
 fail_pipeline_cache:
    tu_destroy_dynamic_rendering(device);
 fail_dynamic_rendering:
@@ -3421,6 +3503,8 @@ tu_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    tu_destroy_softfloat(device);
 
    ir3_compiler_destroy(device->compiler);
+
+   tu_copy_memory_indirect_finish(device);
 
    vk_pipeline_cache_destroy(device->mem_cache, &device->vk.alloc);
 
