@@ -342,6 +342,61 @@ Two decodes are outstanding, in this order:
 Both are reverse-engineering tasks on `Turnip-Rutabaga-v3`, not driver changes,
 and neither can be shortcut by another smoke run.
 
+## CPU and power differential vs the reference driver
+
+Users report that GameHub's rutabaga driver runs games at lower power. There is **no measurement**
+behind that yet, and the number it is usually read from is unreliable: `PWR` in the overlay is the
+battery rail, which on this device reports `75.7 W` while `status=Full` and the pack is charging
+(`current_now` negative), and `0.4–1.2 W` when idle. It describes the charger, not the GPU.
+
+The honest metric is **milliwatts per frame**, not watts: a driver that renders fewer frames draws
+less power for free, and that is not a win. Any comparison needs the same scene, the same fps cap and
+the device discharging.
+
+### What the reference driver actually does differently (proven, from its `.so`)
+
+Only the suballocator layout. From `tu_CreateDevice` (`0x98b404`):
+
+| allocator | vendor | ours |
+|---|---|---|
+| `pipeline_suballoc` | 256 KiB (`mov w2, #0x40000` @ `0x98be54`) | 128 KiB |
+| `shader_suballoc` | 128 KiB, separate (`0x98beac`, name `0x95037`) | absent — shaders share `pipeline_suballoc` |
+
+Everything else in this area is identical or favours us; see the corrections below. P7 in `PLAN.md`
+adopts these two parameters. That is the whole of the transferable change.
+
+### Three claims made about this that were wrong
+
+Recorded so they are not repeated:
+
+1. **"Event and vis_stream chunks are 16× smaller."** False. The vendor uses `getpagesize()` for
+   both (`0x98bef8`/`0x98bf38`), and so do we. No difference.
+2. **"The vendor has a 16-slot free list for suballocated BOs."** False. The vendor's
+   `tu_suballoc_bo_free` (`0xa17fd0`, 56 B) is a single `cached_bo` slot at `+0x20`, and
+   `tu_bo_suballocator_init` (`0xa17e04`) only ever clears `bo` and `cached_bo` — there is no free
+   list and no in-place "reuse active BO" path. The 16-slot free list is **ours**, from
+   `b3e727e4fea` on `rutabaga-26.3`.
+3. **"The vendor defers VA frees and we don't."** False on both halves. The twelve symbols matching
+   `deferred` in the vendor are all `vk_common_DeferredOperation*` plus
+   `vk_android_init_deferred_image` — `VK_KHR_deferred_host_operations`, unrelated to BO frees. We
+   carry deferred VA free as `a1e9f888421 tu/kgsl: Fix BDA capture/replay failures due to deferred VA
+   frees`.
+
+### One correction to the frame-cost analysis
+
+An earlier reading took `x11 cmd 10: vkCmdBlitImage … blit=1280x720` in the Hades II log as a
+per-frame WSI copy by the driver, and counted ~3.7 MB/frame of extra bandwidth against us. That is
+wrong: the blit is **gamescope's SGSR upscaling**, enabled for that title by the user. It is not
+driver overhead and it is not present with upscaling off. Remove it from any per-frame cost model.
+
+### What is left
+
+The allocator layout (P7), plus unattributed drift across the ~3 843 upstream commits between the
+vendor's base and ours. The obvious candidates in that window were checked and each either matches
+the vendor or favours us (bindless base addresses: identical function at `0x980dd4`). Settling the
+rest needs a profile — `simpleperf` on both drivers, same scene, time in `ioctl` versus time in
+turnip's own frames. If `ioctl` dominates, it is P7; if not, the profile names the function.
+
 ## What the device is expected to settle
 
 1. **The const file bases c8/c10/c12.** B2 proves no instruction in the vendor `.so` writes them; the

@@ -33,6 +33,7 @@ tu_bo_suballocator_init(struct tu_suballocator *suballoc,
 {
    suballoc->dev = dev;
    suballoc->default_size = default_size;
+   suballoc->max_size = default_size;
    suballoc->flags = flags;
    suballoc->bo = NULL;
    suballoc->cached_bo = NULL;
@@ -66,6 +67,16 @@ tu_suballoc_bo_alloc(struct tu_suballoc_bo *suballoc_bo,
       } else {
          tu_bo_finish(suballoc->dev, bo);
          suballoc->bo = NULL;
+
+         /* A full BO is a signal that the working set does not fit in one
+          * chunk, and every chunk is one BO and therefore one VMA in the
+          * process map table. Doubling keeps a small workload at the caller's
+          * size while bounding the VMA count for a large one, which is what
+          * PBZ needs: its precache died at ~63.5k mappings against
+          * vm.max_map_count = 65 530 purely from 128 KiB chunks. */
+         if (suballoc->default_size < suballoc->max_size)
+            suballoc->default_size =
+               MIN2(suballoc->default_size * 2u, suballoc->max_size);
       }
    }
 

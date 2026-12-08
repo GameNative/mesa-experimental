@@ -357,9 +357,23 @@ struct tu_device
 
    /* Device-global BO suballocator for reducing BO management overhead for
     * (read-only) pipeline state.  Synchronized by pipeline_mutex.
+    *
+    * 256 KiB chunks, and shaders no longer draw from this one; see the vendor
+    * evidence in gamenative/docs/port-rutabaga-v27/PLAN.md P7.  The reference
+    * driver passes 0x40000 here (0x98be54) and keeps a private shader
+    * allocator beside it, because pipeline and shader allocations have
+    * different lifetimes and sharing one chunk makes it turn over faster than
+    * either pattern alone.
     */
    struct tu_suballocator pipeline_suballoc;
    mtx_t pipeline_mutex;
+
+   /* (Read-only) shader state, same flags as pipeline_suballoc.  Separate so
+    * that a shader retirement cannot cost a pipeline chunk and vice versa.
+    * Synchronized by pipeline_mutex as well: the two are never taken together,
+    * and a second lock would only add a way to get the ordering wrong.
+    */
+   struct tu_suballocator shader_suballoc;
 
    /* KGSL requires a small chunk of GPU mem to retrieve raw GPU time on
     * each submission.

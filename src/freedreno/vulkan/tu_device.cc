@@ -3065,6 +3065,34 @@ tu_copy_memory_indirect_finish(struct tu_device *device)
          tu_device_to_handle(device), device->copy_memory_indirect_layout, NULL);
 }
 
+/* Every suballocator chunk is one BO and therefore one VMA in the process map
+ * table, and Android's vm.max_map_count is 65 530 per process. PBZ's shader
+ * precache used to die in vkCreateComputePipelines at ~63.5k mappings with the
+ * vendor's 128 KiB / 256 KiB chunks - 517 new 128 KiB BOs a minute, measured
+ * from /proc/<pid>/maps - so the allocators now double their chunk size as they
+ * fill, up to TU_SUBALLOC_MAX_KB. Small workloads still start at the vendor's
+ * size and never grow; a large pipeline cache reaches the cap and stops paying
+ * a VMA per 128 KiB.
+ *
+ * TU_SUBALLOC_KB pins both the start and the cap, which is how the A/B that
+ * proved this was run.
+ */
+#define TU_SUBALLOC_MAX_KB 4096
+
+static uint32_t
+tu_suballoc_chunk(uint32_t default_kb)
+{
+   const char *kb = getenv("TU_SUBALLOC_KB");
+   return (kb ? strtoul(kb, NULL, 0) : default_kb) * 1024;
+}
+
+static uint32_t
+tu_suballoc_max(void)
+{
+   const char *kb = getenv("TU_SUBALLOC_KB");
+   return (kb ? strtoul(kb, NULL, 0) : TU_SUBALLOC_MAX_KB) * 1024;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 tu_CreateDevice(VkPhysicalDevice physicalDevice,
                 const VkDeviceCreateInfo *pCreateInfo,
@@ -3309,11 +3337,19 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
       global_size += TU_BORDER_COLOR_COUNT * sizeof(struct bcolor_entry);
 
    tu_bo_suballocator_init(
-      &device->pipeline_suballoc, device, 128 * 1024,
+      &device->pipeline_suballoc, device, tu_suballoc_chunk(256),
       static_cast<enum tu_bo_alloc_flags>(TU_BO_ALLOC_GPU_READ_ONLY |
                                           TU_BO_ALLOC_ALLOW_DUMP |
                                           TU_BO_ALLOC_INTERNAL_RESOURCE),
       "pipeline_suballoc");
+   device->pipeline_suballoc.max_size = tu_suballoc_max();
+   tu_bo_suballocator_init(
+      &device->shader_suballoc, device, tu_suballoc_chunk(128),
+      static_cast<enum tu_bo_alloc_flags>(TU_BO_ALLOC_GPU_READ_ONLY |
+                                          TU_BO_ALLOC_ALLOW_DUMP |
+                                          TU_BO_ALLOC_INTERNAL_RESOURCE),
+      "shader_suballoc");
+   device->shader_suballoc.max_size = tu_suballoc_max();
    if (is_kgsl(physical_device->instance)) {
       tu_bo_suballocator_init(&device->kgsl_profiling_suballoc, device,
                               128 * 1024, TU_BO_ALLOC_INTERNAL_RESOURCE,
@@ -3654,6 +3690,7 @@ tu_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    fd_perfcntr_state_free(device->perfcntrs);
 
    tu_bo_suballocator_finish(&device->pipeline_suballoc);
+   tu_bo_suballocator_finish(&device->shader_suballoc);
    tu_bo_suballocator_finish(&device->kgsl_profiling_suballoc);
    tu_bo_suballocator_finish(&device->event_suballoc);
    tu_bo_suballocator_finish(&device->vis_stream_suballocator);

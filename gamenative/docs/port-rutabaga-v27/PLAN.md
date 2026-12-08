@@ -81,7 +81,7 @@ emitted out-of-line in their build (`nir_lower_memcpy`, `nir_format_unpack_11f11
 | P4 | barycentric inputs at an offset | 5 | ~3.5 KB | small ir3/NIR | 4 |
 | P5 | cooperative matrix | 4 | ~25.8 KB | 500–800 LoC | 5 |
 | P6 | mesh / task shader emulation | 25–30 | ~31.6 KB | 2 000+ LoC | 6 (gated) |
-| P7 | suballocator | — | config only | **do not port** (§5) | — |
+| P7 | suballocator: 256 KiB pipeline + separate 128 KiB shader | — | ~30 lines | config + 4 call sites | 7 |
 
 ¹ The `Adreno-Tools-Drivers/docs/60` figure of 8 912 B omits `build_copy_memory_to_image_indirect_fs_shader` (10 960 B by
 direct symbol size), which is the single largest vendor function. Use ~14 KB.
@@ -244,18 +244,59 @@ is mesh-adjacent **or** the extension list shows PBZ taking a mesh path on rutab
 - Gate: extension probe true; `vkCreateGraphicsPipelines`/`vkCreateComputePipelines` on a mesh title
   return without fault; visual differential; map slope unchanged.
 
-### P7 — suballocator: port nothing, keep ours
+### P7 — suballocator: adopt the vendor's layout, keep the free policy
 
-`pipeline_suballoc` stays at 1 MB plus the free-list from `rutabaga-26.3` (`b3e727e4fea`), and the
-256 KB + 128 KB `shader_suballoc` split is **not** ported. Reasons, all measured:
+**Superseding an earlier version of this section**, which said "port nothing, keep 1 MB plus the
+free list from `rutabaga-26.3`". Both halves of that were wrong for this tree:
 
-- 256 KB + split is `Adreno-Tools-Drivers/docs/20` F4 and build C: reproduced exactly, still died at 7X % of the precache.
-- 1 MB is the only change that has ever moved this driver past the wall: 1 208 MiB → 2 059 mappings
-  instead of 22 963, session survived 59 minutes (`Adreno-Tools-Drivers/docs/80`).
-- The 26.3 branch's second commit, `3c1e6d20ee6` ("don't re-map a suballocator BO"), rests on a false
-  premise: `tu_bo_map()` already early-returns when `bo->map` is set (`tu_knl.cc:144`), and the
-  suballocator always passes `placed_addr == NULL`. Drop that commit when replaying; the free-list
-  commit stands on its own.
+- There is no 1 MB to keep. `rutabaga-27.0.0` was cut from pristine `aef7195d4f0` and still carries
+  upstream's `128 * 1024` (`tu_device.cc:3312`, confirmed in the shipped binary as
+  `mov w2, #0x20000`).
+- The 16-slot free list is **our** invention (`b3e727e4fea` on `rutabaga-26.3`), not the vendor's.
+  The reference driver's `tu_suballoc_bo_free` (`0xa17fd0`, 56 B) is a single `cached_bo` slot at
+  `+0x20` with no in-place reuse path — the same policy we already have.
+
+What the vendor actually ships, from `tu_CreateDevice` (`0x98b404`):
+
+| allocator | vendor | ours | evidence |
+|---|---|---|---|
+| `pipeline_suballoc` | **256 KiB** | 128 KiB | `mov w2, #0x40000` @ `0x98be54` |
+| `shader_suballoc` | **128 KiB, separate** (device+0x23c8) | absent | `mov w2, #0x20000` @ `0x98beac`, name at `0x95037` |
+| `kgsl_profiling_suballoc` | 128 KiB | 128 KiB | same |
+| `event_suballoc` | `getpagesize()` | `os_page_size` | same — no change |
+| `vis_stream_suballoc` | `getpagesize()` | 4 KiB | same — no change |
+| free policy | single `cached_bo` | single `cached_bo` | identical — **no new policy** |
+
+**The change, exactly:** `pipeline_suballoc` 128 KiB → 256 KiB; add `shader_suballoc` at 128 KiB and
+move the four sites in `tu_shader.cc` that currently draw from `pipeline_suballoc` onto it
+
+```
+tu_shader.cc:3288   tu_suballoc_bo_alloc(&shader->bo, &dev->pipeline_suballoc, …)
+tu_shader.cc:3327   tu_suballoc_bo_free(&dev->pipeline_suballoc, &shader->bo)
+tu_shader.cc:4316   tu_suballoc_bo_alloc(&shader->bo, &dev->pipeline_suballoc, …)
+tu_shader.cc:4427   tu_suballoc_bo_free(&dev->pipeline_suballoc, &shader->bo)
+```
+
+plus the `init`/`finish` pair beside the existing `pipeline_suballoc` ones in `tu_device.cc`, and the
+field in `tu_device.h` (absent today). ~30 lines, no policy change.
+
+**Why 256 KiB and not 1 MB.** 1 MB was our own memory-ceiling measure and it is a different
+trade — it swaps a hard cap on mappings for a soft cap on RSS (2 059 MiB in 2 059 mappings, and not
+one chunk ever released: `Adreno-Tools-Drivers/docs/80`). This item is not that. It is fidelity to the
+reference driver plus the shader/pipeline split, whose point is BO turnover rather than chunk bytes:
+shader allocations and pipeline allocations have different lifetimes and currently fight over one
+128 KiB chunk, so the active chunk fills and turns over faster than either pattern alone.
+
+**Gate (G0 only, plus G2 if a title runs).** Zero warnings; host mesh test `RESULT: OK`; on a title,
+`gpufaults` unchanged and map slope no worse than the P0.2 baseline. Any power or CPU claim must come
+from a profile (`simpleperf`, `ioctl` vs turnip frames), not from the overlay — see
+`HANDOFF.md` "Why the vendor has this feature at all" and the power note below.
+
+**Deliberately not in scope:** the 1 MB pipeline chunk (a memory-ceiling measure, separate decision);
+the free list (ours, not the vendor's); `3c1e6d20ee6` "don't re-map a suballocator BO" (rests on a
+false premise — `tu_bo_map()` already early-returns when `bo->map` is set at `tu_knl.cc:144`, and the
+suballocator always passes `placed_addr == NULL`).
+
 
 ## 5. Deliberately not ported
 
@@ -264,7 +305,7 @@ is mesh-adjacent **or** the extension list shows PBZ taking a mesh path on rutab
 | `kgsl_bo_init` shape `unsigned int` flags → `IOCTL_KGSL_GPUMEM_ALLOC_ID` only | silently drops `KGSL_MEMFLAGS_FORCE_32BIT` (bit 32). `docs/30` V2. Ours is correct; theirs never fires. |
 | `0x8b` flags on `pipeline_suballoc` (`NO_32B_ROLLOVER`) | on A8XX, low-4 GB placement for data shaders breaks rendering/compute (`cc656a6ce1e`). We carry `tu_bo_ib1_flags()`. |
 | `u_gralloc_mapper_runtime_create` | needs `libui.so`, unresolvable in an app process. |
-| 256 KB pipeline + 128 KB `shader_suballoc` | build C; §P7. |
+| ~~256 KB pipeline + 128 KB `shader_suballoc`~~ | **now ported — moved into P7.** The earlier refusal rested on build C (256 KB + split still died at 7X % of the precache), which measured the *map ceiling*, not the driver's behaviour at the vendor's layout. P7 adopts the layout for BO turnover; the ceiling remains a separate item. |
 | mesh ring implementation (ours, `Adreno-Tools-Drivers/patches/.../0001`) | different design from theirs; keep the patch as a record, do not revive it under a rutabaga port. |
 
 ## 6. Commit series (suggested)
@@ -277,6 +318,7 @@ u_gralloc: verify IMapper parity, delete the AIMapper backend
 ir3: lower barycentric inputs at an offset
 tu: lower cooperative matrix through NIR
 tu: mesh and task shader emulation through NIR lowering
+tu: split shader allocations onto their own suballocator, 256K pipeline chunks
 ```
 
 Each commit must build alone, and each must name its own gate result in the message body (what was
