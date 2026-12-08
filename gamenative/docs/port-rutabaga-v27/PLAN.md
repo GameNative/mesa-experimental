@@ -198,11 +198,19 @@ planned; the commit follows it.
 - Gate: a test title path that queries the extension behaves; no new faults; symbol gate (§7) shows
   the 8 tu_ symbols at order-of-magnitude matching sizes.
 
-**Measured 2026-12-09, and the gate's premise was wrong.** `gamenative/tests/copyind-smoke/` issues
-indirect copies into a poisoned destination and compares every byte: `COPYINDIRECT-OK` at counts 1,
-4 and 8 and at strides 24, 32 and 64. The implementation is correct for the buffer-to-buffer form;
-the memory-to-image form is still unimplemented and unadvertised (`indirectMemoryToImageCopy =
-false`).
+**Measured 2026-12-09. Half the item exists, and the other half was advertised anyway.**
+`gamenative/tests/copyind-smoke/` issues indirect copies into a poisoned destination and compares
+every byte: `COPYINDIRECT-OK` at counts 1, 4 and 8 and at strides 24, 32 and 64 — on a build whose
+allow-list was patched, because the stock build filters the extension out (below).
+
+`tu_CmdCopyMemoryToImageIndirectKHR` **did not exist at all** — `git grep` over `src/freedreno/`
+returns nothing, and on a bypassed build `vkGetDeviceProcAddr` returned `0x0` for it — while
+`tu_device.cc:237` set `.KHR_copy_memory_indirect = true`. A non-NULL `vkGetDeviceProcAddr` for
+every command of an enabled extension is required, so that was a latent non-conformance: harmless
+only because the platform gate hides it, and fatal at API 37. Fixed by defining the entrypoint
+(`tu_cmd_buffer.cc`, logging and returning) in the shape NVK ships — extension enabled, only
+`indirectMemoryCopy` true, stub for the image form. Implementing the image form properly needs the
+FS-shader builder the reference driver carries (10 960 B), and is not done.
 
 But no application can reach either on this platform. The runtime filters device extensions through
 `vk_android_allowed_device_extensions`, whose entry reads `ANDROID_API_LEVEL >= 37`; this build is
@@ -211,11 +219,31 @@ numbers above came from a build that bypassed the allow-list, since removed. So 
 verified and unreachable — not advertised, and not a parity gap, because the vendor does not
 advertise it either.
 
-### P3 — gralloc: verify, then delete rather than port — *resolved: keep upstream, no work*
+### P3 — gralloc: the premise was wrong; the driver uses the fallback backend
 
-`rutabaga-27.0.0` is stock mesa, so the upstream IMapper backend (`u_gralloc_imapper5_api.cpp`)
-is already what is in use and the AIMapper patch is absent from this branch. Nothing to
-port; see `LOG.md` for the recorded decision.
+**Corrected 2026-12-09 by measurement.** The earlier text said "the upstream IMapper backend is
+already what is in use". It is not. The build passes `-Dandroid-stub=true`
+(`gamenative/build-v27-android.sh:116`), which leaves `dep_android_ui` and `dep_android_mapper4` as
+`null_dep` in `src/util/u_gralloc/meson.build`, so neither IMapper source is compiled: the objects
+are `u_gralloc{,_cros_api,_fallback,_internal,_libdrm,_qcom}.c.o` and the `.so` exports no
+`u_gralloc_imapper_api_create` at all. At runtime the driver says so itself:
+
+```
+MESA: Gralloc doesn't support lock_ycbcr ...
+MESA: Using fallback gralloc implementation
+```
+
+So the backend is `U_GRALLOC_TYPE_FALLBACK`. A title still renders — `PBZ.exe` holds
+`/dev/kgsl-3d0` and dmabuf fds, and `dumpsys SurfaceFlinger --latency` shows 128 non-zero frame
+timestamps — and `vkGetAndroidHardwareBufferPropertiesANDROID` returns a sane
+`allocationSize=16384 memoryTypeBits=0x7 format=37 formatFeatures=0x3fd83`. What the fallback
+cannot supply is the gralloc *metadata*: UBWC flags, the modifier, and the stride come from ioctl
+guesses rather than from IMapper, which is exactly what the at-offset/AIMapper work existed for.
+
+The gate's second clause ("basic-info byte-identical between backends") is therefore
+**unmeasurable** — there is only one backend in the binary. Re-scoped: either build with the mapper
+deps satisfied and compare, or accept fallback and verify UBWC/`IMPLEMENTATION_DEFINED` buffers
+work on it. The first is a build-configuration change, not a port.
 
 - Read: `src/util/u_gralloc/u_gralloc.c`, `u_gralloc_imapper5_api.cpp`, `Adreno-Tools-Drivers/patches/android/aimapper/*`.
 - Step 1: build one binary with the AIMapper backend and one with upstream IMapper, log

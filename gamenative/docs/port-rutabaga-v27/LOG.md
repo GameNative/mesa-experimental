@@ -1608,3 +1608,52 @@ One harness lesson worth keeping: the command and info structs must be spelled f
 `include/vulkan/vulkan_core.h`, not from the NDK's. The NDK carries only the `NV` variant, so the
 first build used a struct with the right name and the wrong shape, and the driver read its copy
 count out of whatever happened to sit in that field.
+
+## 2026-12-09 (6) — P2 and P3 audited on device: both were overstated
+
+Two items that the plan called done were not.
+
+**P2 was advertising an entrypoint it did not have.** `tu_CmdCopyMemoryToImageIndirectKHR` does not
+exist anywhere in `src/freedreno/` — `git grep` returns nothing — while `tu_device.cc:237` sets
+`.KHR_copy_memory_indirect = true` and `tu_device.cc:878` sets only `indirectMemoryCopy`. On a build
+with the platform gate bypassed, `vkGetDeviceProcAddr("vkCmdCopyMemoryToImageIndirectKHR")` returned
+**0x0**. The spec requires a non-NULL pointer for every command of an enabled device extension, so
+that is a conformance bug, not a gap. It was invisible because
+`vk_android_allowed_device_extensions` gates the whole extension on `ANDROID_API_LEVEL >= 37` and
+this build is 36 — the extension is dropped from enumeration (178 extensions with it absent) and
+`vkCreateDevice` answers `-7`.
+
+Fixed in the shape NVK ships: the extension stays enabled, only `indirectMemoryCopy` is claimed, and
+the image entrypoint is defined and logs. An empty body was tried first and is wrong — it folds to a
+zero-length symbol, and a call would land in whatever the linker placed next; the version committed
+is 0x18 bytes and says why it is not implemented.
+
+The buffer-to-buffer form is sound. Re-measured on this commit with the allow-list patched:
+`COPYINDIRECT-OK` at counts 1, 4 and 8 and strides 24/32/64, every byte exact, and 3 136 / 4 032 /
+2 432 bytes outside the described ranges untouched. The patch was to the generated, gitignored
+`build/.../vk_extensions.c`, and the build afterwards is byte-identical to stock
+(`git status --short` empty, stripped sha `5dd2a997…`).
+
+**P3's premise was false.** The plan said the upstream IMapper backend "is already what is in use".
+It is not, and the driver says so at runtime:
+
+```
+MESA: Using fallback gralloc implementation
+```
+
+The build passes `-Dandroid-stub=true` (`build-v27-android.sh:116`), which leaves `dep_android_ui`
+and `dep_android_mapper4` as `null_dep`, so `src/util/u_gralloc/meson.build` never adds
+`u_gralloc_imapper{4,5}_api.cpp`. The compiled objects are `u_gralloc{,_cros_api,_fallback,_internal,
+_libdrm,_qcom}.c.o`; the `.so` exports `u_gralloc_fallback_create` and no
+`u_gralloc_imapper_api_create`. So the backend is `U_GRALLOC_TYPE_FALLBACK`, and the AIMapper patch
+being absent from the branch is not evidence that IMapper is in use — neither is.
+
+What still holds: a title renders. `PBZ.exe` held `/dev/kgsl-3d0` and dmabuf fds,
+`dumpsys SurfaceFlinger --latency "gndrm-scanout#238"` showed 128 non-zero frame timestamps, and
+`vkGetAndroidHardwareBufferPropertiesANDROID` returned `allocationSize=16384 memoryTypeBits=0x7
+format=37 formatFeatures=0x3fd83`. What the fallback cannot supply is gralloc metadata — UBWC flags,
+modifier, stride — which is what the AIMapper work existed for in the first place.
+
+So the plan's gate ("basic-info byte-identical between backends") cannot be run: there is one
+backend in the binary. Re-scoped to a build-configuration question: satisfy the mapper deps and
+compare, or accept fallback and verify UBWC/`IMPLEMENTATION_DEFINED` buffers on it.

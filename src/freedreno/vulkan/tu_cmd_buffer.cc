@@ -10872,6 +10872,36 @@ tu_CmdCopyMemoryIndirectKHR(VkCommandBuffer commandBuffer,
 }
 TU_GENX(tu_CmdCopyMemoryIndirectKHR);
 
+/* The memory-to-image half of VK_KHR_copy_memory_indirect is not ported: the
+ * reference driver builds a fragment shader for it (10 960 B in its .text) and
+ * this tree has nothing to reuse.  features->indirectMemoryToImageCopy is
+ * therefore false, so a conformant application cannot call this.
+ *
+ * It still has to exist.  vkGetDeviceProcAddr must return a non-NULL pointer
+ * for every command belonging to an enabled device extension, and the
+ * extension *is* enabled -- the buffer-to-buffer form works.  Advertising it
+ * with this entrypoint missing was a latent non-conformance: harmless today
+ * only because vk_android_allowed_device_extensions gates the whole extension
+ * on ANDROID_API_LEVEL >= 37 and this build is 36, so no application can see
+ * it.  At 37 it becomes reachable and would have returned NULL.
+ *
+ * NVK ships the same shape: extension enabled, only indirectMemoryCopy true,
+ * and a stub here.
+ */
+VKAPI_ATTR void VKAPI_CALL
+tu_CmdCopyMemoryToImageIndirectKHR(
+   VkCommandBuffer commandBuffer,
+   const VkCopyMemoryToImageIndirectInfoKHR *pCopyMemoryToImageIndirectInfo)
+{
+   /* Only reachable by an application that ignored the feature bit, which is
+    * already undefined behaviour.  Logging beats both a NULL call and an
+    * empty function: an empty body folds to a zero-length symbol, and calling
+    * one lands in whatever the linker put next.
+    */
+   mesa_loge("tu: vkCmdCopyMemoryToImageIndirectKHR is not implemented "
+             "(indirectMemoryToImageCopy is false)");
+}
+
 template <chip CHIP>
 VKAPI_ATTR void VKAPI_CALL
 tu_CmdDispatchIndirect(VkCommandBuffer commandBuffer,
