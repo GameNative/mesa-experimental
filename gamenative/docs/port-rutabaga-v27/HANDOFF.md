@@ -428,7 +428,7 @@ Recorded so they are not repeated:
    `tu_suballoc_bo_free` (`0xa17fd0`, 56 B) is a single `cached_bo` slot at `+0x20`, and
    `tu_bo_suballocator_init` (`0xa17e04`) only ever clears `bo` and `cached_bo` — there is no free
    list and no in-place "reuse active BO" path. The 16-slot free list is **ours**, from
-   `b3e727e4fea` on `rutabaga-26.3`.
+   `b3e727e4fea`, on what is now `archive/gamenative-26.3`.
 3. **"The vendor defers VA frees and we don't."** False on both halves. The twelve symbols matching
    `deferred` in the vendor are all `vk_common_DeferredOperation*` plus
    `vk_android_init_deferred_image` — `VK_KHR_deferred_host_operations`, unrelated to BO frees. We

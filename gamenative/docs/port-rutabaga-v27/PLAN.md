@@ -37,11 +37,19 @@ measurement before the next one starts.
 | target branch | `rutabaga-27.0.0` @ `aef7195d4f0` | `git rev-parse rutabaga-27.0.0` |
 | version | `27.0.0-devel` | `VERSION` in the tree |
 | target is pristine | yes — no consumer commits | `git log --oneline -1` = upstream commit; reflog shows the branch is the old `build-v27` renamed |
-| reference source tree | `rutabaga-26.3` @ `3c1e6d20ee6` = `mesa-26.3.1-222` | `git describe --tags rutabaga-26.3` |
+| reference source tree | `archive/gamenative-26.3` @ `3c1e6d20ee6` (tag `gamenative-26.3-final`) = `mesa-26.3.1-222` | `git describe --tags gamenative-26.3-final` |
 | reference binary | `Adreno-Tools-Drivers/docs/bin/rutabaga/libvulkan_freedreno.so` | see caveat in §10 |
-| distance | 3 843 commits; 332 in `src/freedreno`; 105 in `src/freedreno/vulkan` | `git rev-list --count rutabaga-26.3..rutabaga-27.0.0 -- src/freedreno[/vulkan]` |
+| distance | 3 843 commits; 332 in `src/freedreno`; 105 in `src/freedreno/vulkan` | `git rev-list --count gamenative-26.3-final..aef7195d4f0 -- src/freedreno[/vulkan]` |
 
-**Naming hazard:** `build-v27` no longer resolves — it was renamed to `rutabaga-27.0.0`
+**Naming hazard, ours, twice bitten.** `archive/gamenative-26.3` is **our** 26.3 build source — the
+26.3 release plus 130 of our own commits (A8XX UBWC swapchain usage, AIMapper5 gralloc, A8xx context
+recovery, bindless invalidate, the suballocator work). It is *not* the vendor reference driver and
+must never be decoded as one. The port's spec is the **binary** at
+`Adreno-Tools-Drivers/Turnip-Rutabaga-v3/libvulkan_freedreno.so` (`781061c5…`), and only that. The
+branch was called `rutabaga-26.3` until 2026-12-08, which invited exactly this misreading; it is
+renamed and the tip tagged so a branch cleanup cannot lose it (it exists on no remote).
+
+**Naming hazard (pre-existing):** `build-v27` no longer resolves — it was renamed to `rutabaga-27.0.0`
 (`git reflog show rutabaga-27.0.0`). `Adreno-Tools-Drivers/docs/study/README.md:72` and parts of `Adreno-Tools-Drivers/docs/60-port-plan.md`
 still say `build-v27`; fix those references in the same commit as this plan (Task P0.1).
 
@@ -248,12 +256,12 @@ is mesh-adjacent **or** the extension list shows PBZ taking a mesh path on rutab
 ### P7 — suballocator: adopt the vendor's layout, keep the free policy
 
 **Superseding an earlier version of this section**, which said "port nothing, keep 1 MB plus the
-free list from `rutabaga-26.3`". Both halves of that were wrong for this tree:
+free list from `rutabaga-26.3`" (as it was then named). Both halves of that were wrong for this tree:
 
 - There is no 1 MB to keep. `rutabaga-27.0.0` was cut from pristine `aef7195d4f0` and still carries
   upstream's `128 * 1024` (`tu_device.cc:3312`, confirmed in the shipped binary as
   `mov w2, #0x20000`).
-- The 16-slot free list is **our** invention (`b3e727e4fea` on `rutabaga-26.3`), not the vendor's.
+- The 16-slot free list is **our** invention (`b3e727e4fea`, on what is now `archive/gamenative-26.3`), not the vendor's.
   The reference driver's `tu_suballoc_bo_free` (`0xa17fd0`, 56 B) is a single `cached_bo` slot at
   `+0x20` with no in-place reuse path — the same policy we already have.
 

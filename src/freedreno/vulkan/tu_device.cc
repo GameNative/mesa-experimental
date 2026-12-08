@@ -897,11 +897,18 @@ tu_get_features(struct tu_physical_device *pdevice,
 
    /* VK_EXT_mesh_shader
     *
-    * Same opt-in as VK_KHR_cooperative_matrix: tu_CmdDrawMeshTasks{Indirect}EXT
-    * exist and emit the AQE dispatch packet, but there is no mesh pipeline, no
-    * shader lowering and no AQE buffer behind them yet, so the extension is
-    * only advertised when TU_MESH is set.  Only meshShader is claimed: no task
-    * shader, no multiview mesh, no primitive fragment shading rate in mesh.
+    * Opt-in, unlike the reference driver, which enables mesh by default and
+    * offers a per-app kill switch (`tu_disable_mesh_shader`, a driconf option:
+    * present as a string in its .so, absent from upstream). The reason is that
+    * our dispatch does not work yet: the pipeline compiles, the AQE layout and
+    * its buffer exist, and tu_CmdDrawMeshTasks{Indirect}EXT emits the Type-7
+    * packet, but with a non-zero grid the CP takes a page fault at address 0
+    * and the queue reports VK_ERROR_DEVICE_LOST. Advertising by default would
+    * turn a title's working non-mesh path into that fault, so the extension is
+    * only claimed when TU_MESH is set.
+    *
+    * Only meshShader and taskShader are claimed: no multiview mesh, no
+    * primitive fragment shading rate in mesh.
     */
    features->meshShader = getenv("TU_MESH") != NULL;
 
