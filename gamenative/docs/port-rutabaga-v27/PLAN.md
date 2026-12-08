@@ -163,14 +163,13 @@ self-contained subsystem → decision → compiler → the big untestable one.
   `study/02`; the drifted `tu_device.cc:3118/3125/3112` and `tu_shader.cc:3266` citations.
 - Remaining mentions of `build-v27` are the rename notes themselves and this plan's history.
 
-**P0.2 — record the baseline driver**
+**P0.2 — record the baseline driver** — *written: `BASELINE.md`*
 - Modify: `docs/port-rutabaga-v27/` (new `BASELINE.md`).
-- Step: build from `rutabaga-27.0.0` with `MESA_BRANCH` (user runs:
-  `MESA_REPO=/data/workspace/Projects/mesa MESA_BRANCH=rutabaga-27.0.0 DRIVER_NAME=GN-Turnip-v27-base bash \
-  /data/workspace/Hacking/drivers/Adreno-Tools-Drivers/build_turnip.sh`),
-  record md5, BuildID, `.text`/`.rodata` sizes, and the marker greps.
-- Gate: md5 reproducible on a second build; marker asserts all pass. A baseline with different
-  md5 on rebuild invalidates every later comparison.
+- Done: the three references (vendor, R2, current tree) with md5, BuildID, `.text`/`.rodata` sizes,
+  marker greps and the device-level numbers, plus what the baseline does **not** have.
+- Gate: md5 reproducibility on a second build is **not** satisfied — `BASELINE.md` says so plainly
+  rather than implying it. Reproducing a 17 MB C++ link byte-for-byte needs `SOURCE_DATE_EPOCH`, a
+  pinned compiler and a pinned build path; until then only BuildID *presence* is informative.
 
 ### P1 — KGSL native timelines (safest, on the submit path) — *implemented, `6c793fdf5b8`, built; device gate open*
 

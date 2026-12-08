@@ -35,6 +35,11 @@ triangle, fragment shader writes opaque green, centre pixel read back.
 | `PIPELINE-FAILED` | mesh path broken at creation |
 | `NO-MESH-EXTENSION` | `TU_MESH` was not set |
 
+Two more modes: `--task` / `--task-noemit` put a task stage in front (see
+`task.task` / `task_noemit.task`), and `--exts` prints the device's raw extension
+list and exits — that is what made the vendor's own feature set diffable
+(`BASELINE.md` §"What the vendor actually advertises").
+
 The instance is created with `VK_EXT_debug_utils` and a messenger, because
 `MESA_DEBUG=0` with no messenger makes `__vk_log_impl` return before printing —
 without it a `VK_ERROR_*` from inside the driver arrives with no explanation.

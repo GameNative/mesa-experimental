@@ -163,11 +163,14 @@ main(int argc, char **argv)
    /* 0 = no task stage, 1 = task stage that launches mesh workgroups (must be
     * refused), 2 = task stage that does not (must be created). */
    int task_mode = 0;
+   bool dump_exts = false;
    for (int i = 2; i < argc; i++) {
       if (strcmp(argv[i], "--task") == 0)
          task_mode = 1;
       else if (strcmp(argv[i], "--task-noemit") == 0)
          task_mode = 2;
+      else if (strcmp(argv[i], "--exts") == 0)
+         dump_exts = true;
    }
    const bool want_task = task_mode != 0;
 
@@ -311,6 +314,13 @@ main(int argc, char **argv)
    enum_ext(pd, NULL, &ext_count, exts);
 
    int have_mesh = has_extension(exts, ext_count, VK_EXT_MESH_SHADER_EXTENSION_NAME);
+
+   if (dump_exts) {
+      for (uint32_t i = 0; i < ext_count; i++)
+         printf("%s\n", exts[i].extensionName);
+      return 0;
+   }
+
    CHECK(have_mesh, "VK_EXT_mesh_shader advertised (%u extensions total)",
          ext_count);
    if (!have_mesh) {
