@@ -10031,15 +10031,29 @@ tu_emit_mesh_view_state(struct tu_cs *cs, uint32_t view_mask,
 static void
 tu_emit_mesh_aqe_packet(struct tu_cmd_buffer *cmd,
                         const struct tu_mesh_shader_layout *layout,
-                        struct tu_bo *aqe_bo, uint32_t grid_x,
+                        struct tu_bo *aqe_bo, struct tu_bo *staging_bo,
+                        uint32_t grid_x,
                         uint32_t grid_y, uint32_t grid_z, uint64_t indirect_va,
                         uint32_t view_parity, bool indirect)
 {
    struct tu_mesh_aqe_dispatch d;
 
+   /* A0/A1 are the two staging regions the packet names by address. Without
+    * them the CP reads VA 0; with them past the end of the BO it reads memory
+    * the draw does not own. Neither is a driver state worth entering, so a
+    * layout whose two budgets exceed the staging BO is dropped here rather
+    * than emitted. */
+   if (staging_bo == NULL ||
+       (((uint64_t) layout->max_vertices * layout->per_vertex_stride +
+         (uint64_t) layout->max_prims * layout->per_primitive_stride) << 13) >
+          TU_MESH_AQE_STAGING_SIZE)
+      return;
+
    memset(&d, 0, sizeof(d));
 
    tu_mesh_aqe_dispatch_fill(&d, layout, aqe_bo);
+
+   d.staging_iova = staging_bo->iova;
 
    d.indirect_gpuaddr = indirect ? indirect_va : 0;
    d.grid_x = indirect ? 0 : grid_x;
@@ -10114,8 +10128,9 @@ tu_CmdDrawMeshTasksEXT(VkCommandBuffer commandBuffer,
       const int view = u_bit_scan(&views);
 
       tu_emit_mesh_view_state(&cmd->draw_cs, view_mask, view, 0);
-      tu_emit_mesh_aqe_packet(cmd, layout, mesh.aqe_bo, groupCountX,
-                              groupCountY, groupCountZ, 0, iteration, false);
+      tu_emit_mesh_aqe_packet(cmd, layout, mesh.aqe_bo, mesh.staging_bo,
+                              groupCountX, groupCountY, groupCountZ, 0,
+                              iteration, false);
    }
 
    tu_mesh_draw_end(cmd, &cmd->draw_cs, &mesh);
@@ -10179,8 +10194,8 @@ tu_CmdDrawMeshTasksIndirectEXT(VkCommandBuffer commandBuffer,
 
          /* 0x94a218 passes the draw index, not 0, as the third argument. */
          tu_emit_mesh_view_state(&cmd->draw_cs, view_mask, view, draw);
-         tu_emit_mesh_aqe_packet(cmd, layout, mesh.aqe_bo, 0, 0, 0, addr,
-                                 iteration, true);
+         tu_emit_mesh_aqe_packet(cmd, layout, mesh.aqe_bo, mesh.staging_bo,
+                                 0, 0, 0, addr, iteration, true);
          iteration++;
       }
    }

@@ -146,7 +146,7 @@ cheaper experiment than porting the task stage: run one title with
 | mesh pipeline creation | **verified** | `vkCreateGraphicsPipelines` returns `VK_SUCCESS` after the three null-dereference fixes |
 | shader compilation + lowering | **verified** | mesh SPIR-V parses, lowers, compiles; pipeline has a cached mesh layout |
 | draw path state (program, per-view, draw end) | **verified** | submit + `vkDeviceWaitIdle` succeed, `gpufaults` unchanged, with the packet suppressed |
-| AQE dispatch packet | **fails on device** | CP faults at address 0 whenever the grid counts are non-zero |
+| AQE dispatch packet | **fails on device, cause is kernel-side state** | CP reads VA 0 on the first dispatch with a non-zero grid. Ruled out with device runs: every payload field (dwords 4..6 are **not** dereferenced - `0x40000000` in them still faults at 0), the program state (faults with `CP_SET_DRAW_STATE` skipped), the program kind (compute and graphics variants fault identically), the staging and AQE BOs (real allocations, no address moves the fault), and the draw-context type (`TYPE_VK`, as the vendor sets it, changes nothing). The AQE itself **is** armed: the kernel loads `gen80000_aqe.fw` at boot and enables `HFI_FEATURE_AQE`, and the vendor `.so` has no AQE init function of its own - so this is a descriptor the AQE reads from state no driver writes |
 | mesh rasterisation | **not reached** | depends on the packet |
 | `TU_MESH` unset ⇒ no behaviour change | **verified** | control run clean, no fault, extension absent |
 

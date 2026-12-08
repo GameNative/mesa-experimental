@@ -440,11 +440,13 @@ region. INFERRED but well supported: the final value is an address term, `*16` i
    per-vertex-format table (`DRAW_REGS[0xea4/4 + shader->[0x1b8]]`, 0x9ad628-0x9ad62c). Either the
    record genuinely is one vertex-format-sized blob, or two unrelated uses share the field. A
    reimplementation must decide; the binary does not say.
-3. **Who writes `c8/c10/c12`.** The three pointers are read by the shaders (CERTAIN) but the command
-   stream writer was not found: `tu_mesh_draw_begin`/`tu_mesh_draw_end`/`tu_emit_mesh_dispatch_packet`
-   never touch a constant-file register, and the only other reference to the BO (`device+0x27d0`) in the
-   whole `.text` is the destructor at 0x98e064. It is presumably pushed by a `CP_LOAD_STATE`-style write
-   elsewhere in `tu_cmd_buffer`/`tu_shader`; locating it is a prerequisite for any port.
+3. **Who writes `c8/c10/c12` — RESOLVED as "no code does".** `P6-AQE-CONST-BASES.md` §1 turns the
+   earlier "not found" into an exhaustive negative: the region immediates (`0x1850000`, `0x2050000`,
+   `0x1800000`) appear exactly once each in the whole `.text`, all inside the packet emitter, and
+   `device+0x27d0` still has only four references. The only const-file write on the mesh path is
+   `tu_mesh_draw_begin → tu6_draw_common → tu_emit_consts → tu6_emit_const`, a bulk
+   `CP_LOAD_STATE6_FRAG` upload of the bound program's own constants — pipeline data, never an
+   address. So the bases are composed by the packet's consumer (CP/AQE firmware, not in the image).
 4. **The `flags` block `layout[0x4d..0x54]`.** Six bytes are OR'd into one 32-bit word in the packet
    (0x97ce54-0x97ce90, 0x97d078). I can name each byte's source but not what any bit means.
 5. **`cmd->[0x1a20]`** is placed in the packet as a 64-bit address but is never *stored* in the .text
@@ -717,8 +719,13 @@ and the immediate 0x5734 is materialised by exactly one instruction in the whole
 
 Consequence: the field is only ever whatever the zero-initialised `tu_cmd_buffer` contains, so the
 packet's `cmd[0x1a20]` slots (p4/p5/p6 direct, p3/p4/p5 indirect) and the `cmd[0x5734]` slot
-(p7 / p6) are **0** at runtime. They are dead fields in this build. A port can emit zeros and lose
-nothing; if the AQE ever needs them, the driver as shipped cannot supply them.
+(p7 / p6) are **0** at runtime.
+
+**Retracted: "dead fields" (device, LOG.md `TU_MESH_INJ` bisection).** p4/p5 are one 64-bit address
+the CP reads. Writing either dword moves the page-fault address to exactly that value; zero is the
+read at VA 0 that has blocked P6. Nothing in `.text` writes the field, which is why it is zero — but
+zero is not harmless here, and the port cannot lose "nothing" by emitting it. What the vendor puts
+there remains unknown, and no writer exists in its `.text` to copy.
 
 **CERTAIN** for: the ordered map, the `indirect[k]==direct[k+1]` relation, both duplicate pairs, the
 byte sizes, and that `cmd+0x1a20`/`cmd+0x5734` have no writer in `.text`.

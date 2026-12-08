@@ -3715,6 +3715,8 @@ tu_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
     */
    if (device->mesh_aqe_bo)
       tu_bo_finish(device, device->mesh_aqe_bo);
+   if (device->mesh_aqe_staging_bo)
+      tu_bo_finish(device, device->mesh_aqe_staging_bo);
 
    if (device->null_accel_struct_bo)
       tu_bo_finish(device, device->null_accel_struct_bo);

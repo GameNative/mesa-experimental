@@ -61,6 +61,15 @@ struct nir_shader;
  */
 #define TU_MESH_AQE_VIEW_STRIDE 0x10000
 
+/* The A0/A1 staging regions (packet tuples {A0, w9} and {A1, w10}) come from
+ * one device-lifetime BO here. w9/w10 are the pipeline's own budgets:
+ * (max_vertices * per_vertex_stride) << 13 and
+ * (max_prims * per_primitive_stride) << 13, so 16 MiB covers every layout this
+ * driver can currently produce; tu_emit_mesh_aqe_packet() refuses a draw whose
+ * two budgets do not fit rather than publishing an address past the end.
+ */
+#define TU_MESH_AQE_STAGING_SIZE 0x1000000
+
 /* Literal payload constants (0x97ce64, 0x97cf68, 0x97cfb0, 0x97cfcc, 0x97cfd4). */
 #define TU_MESH_AQE_CONST_100    0x100
 #define TU_MESH_AQE_CONST_10000  0x10000
@@ -589,6 +598,7 @@ struct tu_bo *tu_mesh_aqe_bo_get(struct tu_device *dev);
 struct tu_mesh_draw_state
 {
    struct tu_bo *aqe_bo;   /* device-wide mesh_aqe_memory, or NULL */
+   struct tu_bo *staging_bo; /* the A0/A1 staging BO, or NULL */
    uint32_t view_parity;   /* iteration & 1, the region E selector */
 };
 
@@ -673,11 +683,16 @@ struct tu_mesh_aqe_dispatch
    uint32_t metadata_size;  /* w9 */
    uint32_t primitive_size; /* w10 */
 
-   /* Opaque "heap top" GPU address (x12 at 0x97cf3c). In the vendor driver it
-    * is *(*(device->[0x1798] + 0x1a80) + 0x1c10) - primitive_size + 0x1068000;
-    * that chain has no counterpart in this tree, so this stays zero.
+   /* GPU address of the A0 staging region: the base of the two ordinary-memory
+    * regions the packet publishes as {addr64, size32} tuples, A0 = size_a =
+    * metadata_size bytes and A1 = primitive_size bytes immediately after it.
+    * (Vendor: A0 = D - size_b - size_a, A1 = D - size_b, with D a general-heap
+    * top at *(*(device+0x1a80)+0x1c10); this tree has no such heap, so the two
+    * regions live in mesh_aqe_staging_bo and A0 is that BO's base.) Zero means
+    * no staging memory: the packet describes two regions at address 0, which
+    * is what the CP faults on.
     */
-   uint64_t sink_addr;
+   uint64_t staging_iova;
 
    /* iteration & 1 from tu_CmdDrawMeshTasksEXT; only bit 0 is used. */
    uint32_t view_parity;

@@ -471,6 +471,10 @@ struct tu_device
     * always resident, and released with the device, not per draw.
     */
    struct tu_bo *mesh_aqe_bo;
+   /* The AQE's two ordinary-memory staging regions (packet tuples A0/A1). The
+    * vendor bump-allocates them from a general heap below its heap top; this
+    * tree has no such heap, so they come from one always-resident BO. */
+   struct tu_bo *mesh_aqe_staging_bo;
    mtx_t mesh_aqe_mtx;
 
    struct util_dynarray dynamic_rendering_pending;

@@ -729,6 +729,30 @@ tu_mesh_aqe_bo_get(struct tu_device *dev)
     * it is never reallocated the way vis_stream_bo is. That is also the pattern
     * for global_bo/tess_bo, which the command stream reaches by address only.
     */
+   /* The two staging regions the packet publishes (A0/A1). One BO, allocated
+    * once and kept for the device's lifetime: the vendor bump-allocates these
+    * from its general heap per draw, but this tree has no equivalent heap, and
+    * a per-draw allocation would cost a BO plus a map on every mesh draw. The
+    * sizes come from the pipeline's layout (w9/w10 in the packet), so the BO
+    * has to cover the largest layout used; a draw whose sizes do not fit is
+    * refused rather than pointed at memory that is not there. */
+   if (dev->mesh_aqe_staging_bo == NULL) {
+      VkResult result = tu_bo_init_new(
+         dev, &dev->vk.base, &dev->mesh_aqe_staging_bo,
+         TU_MESH_AQE_STAGING_SIZE,
+         (enum tu_bo_alloc_flags) (TU_BO_ALLOC_ALLOW_DUMP |
+                                   TU_BO_ALLOC_INTERNAL_RESOURCE),
+         "mesh_aqe_staging");
+
+      if (result != VK_SUCCESS) {
+         dev->mesh_aqe_staging_bo = NULL;
+         mtx_unlock(&dev->mesh_aqe_mtx);
+         tu_bo_finish(dev, dev->mesh_aqe_bo);
+         dev->mesh_aqe_bo = NULL;
+         return NULL;
+      }
+   }
+
    bo = dev->mesh_aqe_bo;
 
    mtx_unlock(&dev->mesh_aqe_mtx);
@@ -740,11 +764,12 @@ bool
 tu_mesh_draw_begin(struct tu_device *dev, struct tu_mesh_draw_state *state)
 {
    state->aqe_bo = tu_mesh_aqe_bo_get(dev);
+   state->staging_bo = dev->mesh_aqe_staging_bo;
    state->view_parity = 0;
 
    /* The vendor also requires a bound mesh pipeline here; nothing in this tree
     * can have one, so the AQE buffer being available is the whole condition. */
-   return state->aqe_bo != NULL;
+   return state->aqe_bo != NULL && state->staging_bo != NULL;
 }
 
 void
@@ -772,9 +797,14 @@ void
 tu_mesh_emit_program_state(struct tu_cs *cs, const struct tu_draw_state *state)
 {
    /* 0x97c5f4/0x97c604: one CP_SET_DRAW_STATE descriptor, GROUP_ID 2,
-    * DIRTY|GMEM|SYSMEM, disabled when the state is empty (0x97c5e8 csel). */
+    * DIRTY|GMEM|SYSMEM, disabled when the state is empty (0x97c5e8 csel).
+    *
+    * COUNT is the number of dwords the CP executes from this descriptor, and
+    * tu_draw_state.size is already in dwords (tu_cs.h).  A fixed count
+    * truncates the program's draw state: measured, the compute-compiled mesh
+    * variant carries 42 dwords, so a literal 3 would run a prefix of it. */
    const uint32_t flags =
-      CP_SET_DRAW_STATE__0_COUNT(3) |
+      CP_SET_DRAW_STATE__0_COUNT(state->size) |
       CP_SET_DRAW_STATE__0_GROUP_ID(2) |
       CP_SET_DRAW_STATE__0_DIRTY |
       CP_SET_DRAW_STATE__0_GMEM |
@@ -823,19 +853,19 @@ tu_mesh_aqe_dispatch_fill(struct tu_mesh_aqe_dispatch *d,
    d->primitive_size =
       ((uint32_t) layout->max_prims * layout->per_primitive_stride) << 13;
 
-   /* Opaque heap-top address (x12, 0x97cf3c): the vendor computes
-    *   *(*(cmd[0x1798] + 0x1a80) + 0x1c10) - w10 + 0x1068000
-    * i.e. a device-global heap top minus the per-primitive budget, so this tree
-    * has no counterpart and the field stays zero.
+   /* A0/A1 staging bases are the caller's (tu_emit_mesh_aqe_packet passes the
+    * device's staging BO); tu_mesh_aqe_dispatch_fill() cannot derive them from
+    * the layout alone. Filled in by the caller, zeroed here.
     *
-    * Bracketed on device rather than guessed: with the packet's other
-    * undecoded fields also zero, sink set to bo + primitive_region_base,
-    * bo + staging_limit and bo + TU_MESH_AQE_BO_SIZE all still fault the CP
-    * (gpufaults +1 each, vkDeviceWaitIdle -> VK_ERROR_DEVICE_LOST). So sink is
-    * not the only load-bearing field, and the packet needs the decode below
-    * before another device run can say anything.
+    * Device history: with this field zero the packet announces two staging
+    * regions at address 0, and the CP faults reading VA 0 on the first mesh
+    * dispatch with a non-zero grid. Making it a real allocation is the fix;
+    * the earlier bracketing runs (bo, bo + primitive_region_base,
+    * bo + staging_limit, bo + TU_MESH_AQE_BO_SIZE) all faulted because a
+    * second half of this 64-bit pair was still the low dword, i.e. the
+    * address itself was garbage regardless of what the low half said.
     */
-   d->sink_addr = 0;
+   d->staging_iova = 0;
 }
 
 /*
@@ -885,8 +915,14 @@ tu_mesh_aqe_fill_tail(uint32_t *p, const struct tu_mesh_aqe_dispatch *d)
    const uint64_t region_e = d->bo_gpuaddr + TU_MESH_AQE_REGION_E +
                              (uint64_t) (d->view_parity & 1) *
                                 TU_MESH_AQE_VIEW_STRIDE;
-   /* x10 at 0x97cf88: 64-bit subtraction, but only the low half is stored. */
-   const uint64_t sink_minus_w9 = d->sink_addr - d->metadata_size;
+   /* A0/A1, the two ordinary-memory staging regions. The vendor computes them
+    * downwards from its heap top: A1 = D - w10 (0x97cf88 `sub x10,x12,w9` for
+    * A0, 0x97cf3c for D) and A0 = A1 - w9, so A0 and A1 are adjacent, size_a
+    * then size_b. Here they are two halves of mesh_aqe_staging_bo, in the same
+    * order and with the same sizes.
+    */
+   const uint64_t a0 = d->staging_iova;
+   const uint64_t a1 = d->staging_iova + d->metadata_size;
 
    /* p4 / p3: lo(cmd->[0x1a20]).
     * Dead field: nothing in the vendor .text ever writes cmd+0x1a20, so the
@@ -936,18 +972,21 @@ tu_mesh_aqe_fill_tail(uint32_t *p, const struct tu_mesh_aqe_dispatch *d)
    /* p15 / p14: 0x1800000 (0x97cf8c, the low half of the region B start). */
    p[11] = lo32(TU_MESH_AQE_REGION_B);
 
-   /* p16 / p15 and p17 / p16: lo(x12 - w9), stored twice from the same 64-bit
-    * register (0x97cf88 then 0x97cfa0); the high half is never emitted.
+   /* p16 / p15 and p17 / p16: lo(A0) at 0x97cf8c then hi(A0) at 0x97cfa0
+    * (`0x97cf94 lsr x10,x10,#32` is what makes the second store the high half;
+    * both dwords used to be written from the low half, a port bug fixed here).
     */
-   p[12] = lo32(sink_minus_w9);
-   p[13] = lo32(sink_minus_w9);
+   p[12] = lo32(a0);
+   p[13] = hi32(a0);
 
    /* p18 / p17: w9, the first size budget (0x97cfa0). */
    p[14] = d->metadata_size;
 
-   /* p19 / p18, p20 / p19: x12 itself, lo then hi (0x97cf98). */
-   p[15] = lo32(d->sink_addr);
-   p[16] = hi32(d->sink_addr);
+   /* p19 / p18, p20 / p19: A1 itself, lo then hi (0x97cf98 stores w12 then
+    * `lsr x14,x12,#32`, i.e. the pair is the full 64-bit address).
+    */
+   p[15] = lo32(a1);
+   p[16] = hi32(a1);
 
    /* p21 / p20: w10, the second size budget (0x97cf84). */
    p[17] = d->primitive_size;

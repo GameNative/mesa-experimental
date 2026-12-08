@@ -674,8 +674,14 @@ main(int argc, char **argv)
    PFN_vkCmdDrawMeshTasksEXT draw_mesh =
       (PFN_vkCmdDrawMeshTasksEXT) gdpa(dev, "vkCmdDrawMeshTasksEXT");
    CHECK(draw_mesh != NULL, "vkCmdDrawMeshTasksEXT resolved");
-   if (draw_mesh)
-      draw_mesh(cmd, 1, 1, 1);
+   if (draw_mesh) {
+      /* Control knob for fault bisection: TU_GRID=0 emits a zero grid, which
+       * is the clean baseline - the dispatch only faults once a workgroup
+       * actually starts. */
+      const char *g = getenv("TU_GRID");
+      unsigned n = g ? (unsigned) atoi(g) : 1u;
+      draw_mesh(cmd, n, n, n);
+   }
 
    D(vkCmdEndRendering)(cmd);
 
