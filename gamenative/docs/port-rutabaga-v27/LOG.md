@@ -1490,3 +1490,69 @@ Not yet answered: whether the preemption fault is a function of run time, of the
 walked into, or of one particular submission. The BR/BV ring positions (`rb 0118/0969` for both)
 would be the place to start — a ring position that matches on both pipes says the fault is at a
 specific point in the stream, not a random clock.
+
+## 2026-12-09 (4) — P4: barycentric, measured
+
+P4 was called the last vendor parity gap, and it was scoped as real work: the reference driver ships
+`VK_KHR_fragment_shader_barycentric` and this tree had no advertisement, no lowering for any
+`load_barycentric_coord_*`, and no path from `gl_BaryCoordEXT` at all.
+
+**It is now implemented and numerically correct.** `gamenative/tests/bary-smoke/` draws one triangle
+whose vertices the C side also knows, writes the weights as colour, and compares every covered pixel
+against the analytic value:
+
+```
+RESULT: BARY-OK  perspective weights match on all 1222 covered pixels
+RESULT: BARY-OK  affine weights match on all 1222 covered pixels
+RESULT: BARY-CONTROL-OK  the harness renders (1222 pixels)
+```
+
+What was added:
+
+- `ir3_nir_lower_barycentric_coord` — `load_barycentric_coord_{pixel,centroid,sample}` become the
+  three weights `(i, j, 1 - i - j)` of the interpolator's own coordinate space. There is no
+  barycentric generator on this hardware; the coordinates come from the same interpolator that
+  supplies every other fragment input, which is why the lowering is a `vec3` built out of one
+  `load_barycentric_*` rather than a new instruction.
+- `ir3_nir_lower_barycentric_at_sample` — `InterpolateAtSample` has no per-sample hardware form, so
+  it becomes the at-offset form driven by the sample position, which ir3 already handled.
+- advertised under `TU_BARYCENTRIC`, with `triStripVertexOrderIndependentOfProvokingVertex`
+  claimed because `VK_EXT_provoking_vertex` is already a real per-pipeline mode here.
+
+**The channel order was wrong first, and the harness is what found it.** The interpolator forms a
+value as `(1 - i - j) * v0 + i * v1 + j * v2`, so the coordinates belong to the vertices as
+`(w0, w1, w2) = (1 - i - j, i, j)` — the derived weight is the *third* one, and it goes *first*. The
+initial implementation emitted the pair first, which produced a perfectly plausible image in which
+every pixel's channels were rotated by one: measured across 1222 pixels, the output matched
+`(w1, w2, w0)` with a maximum error of 8.8e-05. That is the whole argument for having a harness
+instead of a screenshot.
+
+**Per-vertex (`PerVertexKHR`) inputs are refused, not implemented.** A per-vertex input is the raw
+attribute of one triangle corner; this driver's only source for a fragment input is the interpolator,
+which returns one value at one location, and three corner values cannot be recovered from that plus
+the barycentric pair. So a shader that declares one gets `VK_ERROR_FEATURE_NOT_PRESENT` at pipeline
+creation.
+
+Getting the refusal to be a refusal took three tries, and the first two are worth recording because
+they were both "the check ran and saw nothing":
+
+1. In `tu_shader_create`, over `nir_foreach_shader_in_variable`: the variable had already left
+   `nir_var_shader_in` by then, so the loop found nothing and the shader went to ir3, which aborted
+   with a null source in `ir3_get_src_maybe_shared`.
+2. Same place, over every variable: still nothing — `shader->variables` is empty at that point and
+   the input is already an intrinsic.
+3. In `tu_spirv_to_nir`, immediately after `vk_pipeline_shader_stage_to_nir`, where the variable list
+   is still intact. This one fires. `tu_spirv_to_nir` gained a `VkResult *fail_result` out-parameter
+   so the refusal reports `VK_ERROR_FEATURE_NOT_PRESENT` rather than being flattened into an
+   out-of-memory.
+
+Three harness bugs also had to go before any of the numbers meant anything, and all three read like
+driver faults: clipping (a GPU does not rasterise outside the viewport, a CPU predicate does), a
+linear-tiled colour target (edge pixels disagreed with the rasteriser; now optimal-tiled with a
+`vkCmdCopyImageToBuffer` read-back), and the framebuffer row order (Vulkan row 0 is NDC y = -1, so
+getting it backwards mirrors the predicted triangle). The `BARY_CONST=1` control shader exists to
+separate those from a real lowering bug, and it earned its place on the first day.
+
+The gap that remains inside the extension is `PerVertexKHR`, and it is now an honest refusal rather
+than a crash. Everything else the extension adds — the two built-ins, at-offset and at-sample
+interpolation — is implemented and measured.

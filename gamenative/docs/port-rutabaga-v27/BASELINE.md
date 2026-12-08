@@ -67,7 +67,7 @@ on the device (`mesh-smoke … --exts`, both drivers, same unit, same loader):
 | extension count | **180** | 179 (178 unset, 180 with `TU_MESH=1 TU_COOPMAT=1`) |
 | `VK_EXT_mesh_shader` | **absent** | present under `TU_MESH` |
 | `VK_KHR_cooperative_matrix` | **present**, N up to 64 | present only under `TU_COOPMAT`, **N=16 only** (64x64 and 64x32 exceed the 32 KiB shared budget and are not advertised) |
-| `VK_KHR_fragment_shader_barycentric` | **present** | **absent** |
+| `VK_KHR_fragment_shader_barycentric` | **present** | present under `TU_BARYCENTRIC`; weights verified numerically, `PerVertexKHR` refused |
 | `VK_EXT_frame_boundary` | present | absent |
 | vendor-only, upstream drift | `VK_EXT_astc_decode_mode`, `VK_EXT_depth_range_unrestricted`, `VK_EXT_fragment_shader_interlock` | — |
 | ours-only, upstream drift | — | `VK_EXT_conservative_rasterization`, `VK_EXT_hdr_metadata`, `VK_QCOM_rotated_copy_commands`, `VK_VALVE_buffer_device_address_allocation_alignment` |

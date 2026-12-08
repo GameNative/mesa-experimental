@@ -68,3 +68,10 @@ The tree is byte-identical to the pre-fold tip (`c94f9cf6518`), preserved on
 `4f7193352b1`'s and that of the third equals the tip's, so the two commits that
 carry driver code are the two states that were built and run on the device; the
 second adds no C++ at all.
+
+## Fourth fold: P4
+
+P4 landed as one commit (`8550a7ebc41`): the lowering, the advertisement, the
+refusal and the harness arrived together because they were validated together,
+and separating the refusal from the advertisement would leave a commit that
+advertises an extension it crashes on.

@@ -239,6 +239,7 @@ get_device_extensions(const struct tu_physical_device *device,
       .KHR_dedicated_allocation = true,
       .KHR_deferred_host_operations = true,
       .KHR_depth_clamp_zero_one = true,
+      .KHR_fragment_shader_barycentric = getenv("TU_BARYCENTRIC") != NULL,
       .KHR_depth_stencil_resolve = true,
       .KHR_descriptor_update_template = true,
       .KHR_device_group = true,
@@ -895,6 +896,22 @@ tu_get_features(struct tu_physical_device *pdevice,
     */
    features->cooperativeMatrix = getenv("TU_COOPMAT") != NULL;
 
+   /* VK_KHR_fragment_shader_barycentric
+    *
+    * Opt-in while it is being validated.  What backs it: gl_BaryCoordEXT and
+    * gl_BaryCoordNoPerspEXT become nir_load_barycentric_coord_*, which
+    * ir3_nir_lower_barycentric_coord turns into the (i, j, 1 - i - j) triple of
+    * the interpolator's own coordinate space, and InterpolateAt* stay on the
+    * paths they already had.  There is no hardware barycentric generator here;
+    * the coordinates come from the same interpolation hardware that supplies
+    * every other fragment input.
+    *
+    * What it does not yet claim: per-vertex (PerVertexKHR) inputs, which need a
+    * raw attribute per triangle corner rather than an interpolated one, and are
+    * refused at pipeline creation (see tu_pipeline_shader_stage_is_supported).
+    */
+   features->fragmentShaderBarycentric = getenv("TU_BARYCENTRIC") != NULL;
+
    /* VK_EXT_mesh_shader
     *
     * Opt-in, unlike the reference driver, which enables mesh by default and
@@ -1536,6 +1553,13 @@ tu_get_properties(struct tu_physical_device *pdevice,
    /* VK_EXT_provoking_vertex */
    props->provokingVertexModePerPipeline = true;
    props->transformFeedbackPreservesTriangleFanProvokingVertex = false;
+
+   /* VK_KHR_fragment_shader_barycentric */
+   /* Everything here rasterises triangles through the same interpolator, and
+    * VK_EXT_provoking_vertex above is already a real per-pipeline mode, so the
+    * barycentric weights do not depend on which vertex the strip calls first.
+    */
+   props->triStripVertexOrderIndependentOfProvokingVertex = VK_TRUE;
 
    /* VK_KHR_line_rasterization */
    props->lineSubPixelPrecisionBits = 8;

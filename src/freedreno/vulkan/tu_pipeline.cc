@@ -5180,8 +5180,14 @@ tu_compute_pipeline_create(VkDevice device,
 
       struct ir3_shader_key ir3_key = {};
 
+      VkResult stage_fail = VK_ERROR_OUT_OF_HOST_MEMORY;
       nir_shader *nir = tu_spirv_to_nir(dev, pipeline_mem_ctx, flags,
-                                        stage_info, &key, MESA_SHADER_COMPUTE);
+                                        stage_info, &key, MESA_SHADER_COMPUTE,
+                                        &stage_fail);
+      if (!nir) {
+         result = stage_fail;
+         goto fail;
+      }
 
       nir_initial_disasm = executable_info ?
          nir_shader_as_str(nir, pipeline->base.executables_mem_ctx) : NULL;

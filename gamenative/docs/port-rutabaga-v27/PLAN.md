@@ -215,13 +215,23 @@ port; see `LOG.md` for the recorded decision.
   that an AdrenoTools-loaded driver cannot resolve by basename (`Adreno-Tools-Drivers/docs/60` P3).
 - Gate: swapchain renders; `u_gralloc` basic-info byte-identical between backends.
 
-### P4 — barycentric inputs at an offset
+### P4 — barycentric
 
 - Modify: `src/freedreno/ir3/ir3_nir.c` (`ir3_nir_lower_barycentric_coord_at_offset`),
-  `src/freedreno/vulkan/tu_shader.cc` (`create_frag_barycentric_coord`, inloc fixups).
+  `src/freedreno/ir3/ir3_nir_lower_load_barycentric_at_offset.c`, `tu_device.cc`.
 - Steps: (1) add the lowering and wire it where `lower_barycentric` runs today; (2) handle the
   offset form of `nir_intrinsic_load_barycentric_*`; (3) fix up inloc ordering for packed inputs.
-- Gate: visual differential on the same scene (screenshot set, same camera); no new faults.
+
+**Gate met 2026-12-09, numerically rather than visually.** `gamenative/tests/bary-smoke/` renders a
+known triangle and compares the weights against the analytic value: `BARY-OK` on all 1222 covered
+pixels for both `gl_BaryCoordEXT` and `gl_BaryCoordNoPerspEXT`, with a constant-colour control that
+proves the harness itself renders. The channel order was wrong on the first attempt — the derived
+weight is the third one, not the first — and only the harness could see it.
+
+`PerVertexKHR` inputs are **not** implemented: they are refused at `tu_spirv_to_nir` with
+`VK_ERROR_FEATURE_NOT_PRESENT`, because a per-vertex input needs the raw attribute of a triangle
+corner and the interpolator returns one value at one location. The extension is behind
+`TU_BARYCENTRIC` until that changes.
 
 ### P5 — cooperative matrix
 

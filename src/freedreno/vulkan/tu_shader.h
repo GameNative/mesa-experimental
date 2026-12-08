@@ -199,13 +199,17 @@ tu_nir_lower_cooperative_matrix(nir_shader *nir, unsigned subgroup_size);
 bool
 tu_nir_lower_demote_samples(nir_shader *nir);
 
+/* Returns NULL on failure and sets *fail_result to the reason; on success
+ * *fail_result is untouched.
+ */
 nir_shader *
 tu_spirv_to_nir(struct tu_device *dev,
                 void *mem_ctx,
                 VkPipelineCreateFlags2KHR pipeline_flags,
                 const VkPipelineShaderStageCreateInfo *stage_info,
                 const struct tu_shader_key *key,
-                mesa_shader_stage stage);
+                mesa_shader_stage stage,
+                VkResult *fail_result);
 
 template <chip CHIP>
 void
