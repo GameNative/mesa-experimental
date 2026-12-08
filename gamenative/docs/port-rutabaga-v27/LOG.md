@@ -1657,3 +1657,76 @@ modifier, stride — which is what the AIMapper work existed for in the first pl
 So the plan's gate ("basic-info byte-identical between backends") cannot be run: there is one
 backend in the binary. Re-scoped to a build-configuration question: satisfy the mapper deps and
 compare, or accept fallback and verify UBWC/`IMPLEMENTATION_DEFINED` buffers on it.
+
+## 2026-12-09 (7) — four device runs: P6/P8 unchanged, precache survives both shim log and 12_2
+
+Four checks in sequence on HEAD (`0f19617932a`, driver sha256 `20e44665…` — identity is the hash, not
+the version string, which is baked at meson configure and still reads the previous commit).
+
+**P6/P8: nothing changed.**
+
+| test | result | faults |
+|---|---|---|
+| `TU_MESH=1 meshsmoke` | `MESH-NO-OUTPUT` | +1 per dispatch (11→12→13) |
+| `TU_MESH=1 TU_TASK=1 --task-noemit` | `TASK-ACCEPTED` | 0 |
+| `TU_MESH=1 TU_TASK=1 --task` | `TASK-REFUSED -8` | 0 |
+| `--exts` with `TU_MESH` | 179, mesh present | — |
+| `--exts` no env | 178, mesh absent | — |
+
+The dmesg lines are the same ones as a month of prior runs: `GPU PAGE FAULT: addr = 0 … FAULTING
+BLOCK: CP`, exactly one per dispatch, and the two runs at 03:35 are the only faults in the ring
+buffer.
+
+**Precache survives `GNDRM_LOG_VKSHIM=1`.** The container's shim log was turned on (`0` → `1`,
+same-length `sed`, backup `.container.bak-vkshim`) and PBZ launched once:
+
+| | result |
+|---|---|
+| outcome | **COMPLETED** to main menu, 30 min 41 s |
+| GPU faults | 14 → **14** |
+| maps | ended **38 475**, chunks released |
+| shim output | **1 003** `gn-vkshim: proxy:` lines |
+| device lost / ANR | **0** |
+
+So the proxy trace costs nothing measurable. Worth noting what the shim prints, because it bears on
+the P2 fix from this morning:
+
+```
+gn-vkshim: proxy: vkGetDeviceProcAddr MISS dev=… (NULL to the app): vkCmdTraceRaysIndirect2KHR
+```
+
+The shim distinguishes a genuinely missing entrypoint and names it. Had the extension been
+reachable at API 36, `vkCmdCopyMemoryToImageIndirectKHR` would have appeared in that list — the
+conformance bug was visible from the wrapper all along, just filtered out of reach.
+
+**D3D12 feature level 12_2 also survives precache, and does not exercise mesh.**
+
+| | 12_1 | 12_2 |
+|---|---|---|
+| outcome | COMPLETED, main menu | COMPLETED, main menu |
+| time to menu | ~31 min | ~4 min |
+| GPU faults | 0 added | 0 added |
+| peak maps | 38 475 | 38 169 |
+| final maps | 38 475 | 37 946 |
+| device lost / ANR | 0 | 0 |
+
+**The 31-minute-to-4-minute difference is not the feature level.** Both runs had
+`VKD3D_SHADER_MODEL=6_6` and `MESA_SHADER_CACHE_MAX_SIZE=8G`; the second ran against a ~6 GB
+`mesa_shader_cache` and an existing `ProjectPBZ_PCD3D_SM6.upipelinecache` written by the first. It
+is cache warmth. (A stale `applied_config.json` in the prefix still reads `vkd3dLevel=12_1` and
+`VKD3D_SHADER_MODEL=6_0` and will mislead anyone who checks it instead of `.container`.)
+
+**12_2 did not engage mesh.** Zero `mesh` hits in logcat across the run, and no tier or feature-level
+line anywhere in the shim output — I enumerated every distinct `gn-vkshim:` message shape and there
+is no tier or mesh message among them. The live renderer environ does carry
+`VKD3D_FEATURE_LEVEL=12_2`, and vkd3d logged `Enabling support for SM 6.6/6.7/6.8`, so the level
+reached the process. But vkd3d computes the mesh tier as `meshShader && taskShader`, and neither is
+advertised without `TU_MESH`/`TU_TASK`, so 12.2 is being reported through the `fl_override` path
+(device.c:10008) with a tier of zero. Which is exactly the open question from `HANDOFF.md`: a title
+that only *checks* the level is satisfied without any mesh implementation, and PBZ is such a title.
+
+Practical reading: 12_2 is safe for PBZ and buys nothing there. It becomes load-bearing only for a
+title that creates a mesh pipeline, and that path still faults.
+
+The container was restored to its shipping config afterwards (`GNDRM_LOG_VKSHIM=0`,
+`vkd3dLevel=12_1`, `vkd3dFeatureLevel=12_1`) from the backup taken before the test.
