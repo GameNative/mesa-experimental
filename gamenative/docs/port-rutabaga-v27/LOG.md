@@ -1730,3 +1730,63 @@ title that creates a mesh pipeline, and that path still faults.
 
 The container was restored to its shipping config afterwards (`GNDRM_LOG_VKSHIM=0`,
 `vkd3dLevel=12_1`, `vkd3dFeatureLevel=12_1`) from the backup taken before the test.
+
+## 2026-12-09 (8) — the shipping artifact: `GN-Turnip_v27.0.0-R3`
+
+The previous release artifact was `GN-Turnip_v27.0.0-P6.zip`, built 2026-12-07 23:27, which is wrong
+in three independent ways: it predates P7, P8, P5, P4 and the P2 entrypoint fix; it is named after
+the one port item that **does not work**; and its manifest's `packageVersion` was hand-set to `P6`,
+a value no tool produces. Replaced.
+
+**The name.** `GN-Turnip_v27.0.0-R3` — the next release of this line after `R2` (the pre-port build at
+mesa `55823cb5a4`), and deliberately *not* a port-item letter. Port items are internal work units;
+naming a release after one guarantees the name goes stale the moment the next item lands, and here it
+also claimed a feature that faults. The `GN-Turnip_v27.0.0-` prefix and `-R<n>` suffix are what the
+rest of the collection and the CI release use.
+
+**Three defects in `gamenative/build-v27-android.sh` that made that possible.**
+
+1. `pkg_ver="R2"` was the fallback for any `DRIVER_NAME` without a `-R<n>` suffix — so the *default*
+   name produced a manifest claiming to be release 2. Now `dev`, and only an explicit `-R<n>` promotes
+   it. This is the same defect class the Adreno-Tools docs record for `build_turnip.sh`.
+2. The default `DRIVER_NAME` was `GN-Turnip-v27-port`, identical for every tree — two builds of
+   different commits overwrote each other. It now carries the commit:
+   `GN-Turnip-v27.0.0-dev-<sha10>`.
+3. The packaging step never stripped, so the script produced a 67.9 MB zip while every artifact in
+   the collection is ~10 MB. It now runs `llvm-strip --strip-debug` — **not** `--strip-all`, which
+   would take `.symtab` with it and break `mesh_smoke`, `cm_smoke`, `bary_smoke` and
+   `copyind_smoke`, all of which resolve entry points through it.
+
+**The artifact.**
+
+```
+/data/workspace/Hacking/drivers/GN-Turnip_v27.0.0-R3.zip
+  zip     2 869 557 B  sha256 3b70e1d7df2752252d20e335383ad7353490c0944d00965d23a3587e11327a72
+  .so    10 105 176 B  sha256 d033619303df63e2a726be9d57ec7cdcf8856eefe5045c3522655c0917841c39
+                       md5    30e8fa7989fd78a7e2783578d42891ec
+          .text 0x3fea00, one exported dynamic symbol, .symtab present, zero .debug_* sections
+  meta.json  name GN-Turnip_v27.0.0-R3, packageVersion R3, driverVersion Vulkan 1.4.370, minApi 28
+```
+
+Two flat entries, `libvulkan_freedreno.so` and `meta.json`. `meta.json` at the top level is
+load-bearing: `AdrenotoolsManager.installDriver()` unzips into a temp dir and looks for it there.
+
+**Device verification of the shipped bytes**, pushed unmodified (sha256 compared on both sides
+before running): `Mesh`/`--exts` enumerates **178** extensions with no gates set, reports
+`Turnip Adreno (TM) 830  api 1.4.370`, adds **no** GPU faults (15 before, 15 after), and the embedded
+string is `27.0.0-devel (git-0641c04931)` — matching HEAD, which the previous artifact did **not**
+(it reported `git-940830485f` because `git_sha1.h` is a generated header and had not been rebuilt).
+
+**Reproducibility, measured.** Two builds of this commit — the link output at
+`src/freedreno/vulkan/` and the copy `ninja install` placed in `install/lib/` — have identical
+`.text` (sha256 `51d8a09a…`) and identical `.rodata` (`0cfe9c77…`), and differ in exactly 150 bytes
+inside `.dynstr`. So the P0.2 md5 gate is not merely unmet through version strings: even with the
+same version string, the binary is not byte-identical across links, and the difference is confined to
+the dynamic string table. Both variants were loaded on the device with identical results (178
+extensions, no faults). The install-derived copy is the one shipped, so the release is exactly what
+`DRIVER_NAME=GN-Turnip_v27.0.0-R3 ./gamenative/build-v27-android.sh` produces.
+
+**Retired.** `build-v27-android/out/ship/GN-Turnip_v27.0.0-P6.zip` and its `.so` are deleted; the
+directory now holds only the R3 artifact. The copy in `Hacking/drivers/GN-Turnip_v27.0.0-P6.zip` is
+left in place — it is a historical artifact, and removing files from that collection is not this
+commit's business.

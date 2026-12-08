@@ -479,16 +479,31 @@ turnip's own frames. If `ioctl` dominates, it is P7; if not, the profile names t
 ## Device build
 
 ```
-/data/workspace/Hacking/drivers/GN-Turnip_v27.0.0-P6.zip
-  libvulkan_freedreno.so  sha256 ecb5c528083a301af68aa291b4a008fb57efb48f43dec094177226d783986669
-  zip                      sha256 a66c65b61dc1bd44ac759537ced5c116d4d73a57e9d894c20e1d0af39d85bb29
-  mesa d912511d5de, .text 0x3facb0, 8 575 408 B stripped, one dynsym (HMI) like R3
+/data/workspace/Hacking/drivers/GN-Turnip_v27.0.0-R3.zip
+  libvulkan_freedreno.so  sha256 d033619303df63e2a726be9d57ec7cdcf8856eefe5045c3522655c0917841c39
+                          md5    30e8fa7989fd78a7e2783578d42891ec
+  zip     2 869 557 B      sha256 3b70e1d7df2752252d20e335383ad7353490c0944d00965d23a3587e11327a72
+  mesa 0641c04931, .text 0x3fea00, 10 105 176 B stripped, .symtab kept, zero .debug_* sections
+  meta.json  name GN-Turnip_v27.0.0-R3, packageVersion R3, Vulkan 1.4.370, minApi 28
 ```
 
-The build dir relinks on every ninja invocation (the `git_sha1.h` custom target is always dirty), so the shipped .so's sha is the authoritative one; rebuilding changes only that header and the build id. Import it as a driver and set `TU_MESH=1` in the container environment (the extension and every mesh
-path are gated on it; unset, this build behaves like the previous one). A first launch exercises the
-compile path even before any mesh title: `TU_MESH=1` advertises `VK_EXT_mesh_shader`, and a mesh
-pipeline's creation returns success instead of `VK_ERROR_FEATURE_NOT_PRESENT`.
+Built by `DRIVER_NAME=GN-Turnip_v27.0.0-R3 gamenative/build-v27-android.sh`; this is exactly what
+that command emits, not a hand-assembled zip. Two flat entries, with `meta.json` at the top level,
+which is where `AdrenotoolsManager.installDriver()` looks for it.
+
+**What it contains, stated so nobody has to infer it.** The 4 MiB suballocator chunk growth that makes
+PBZ's precache complete; `VK_KHR_fragment_shader_barycentric` and `VK_KHR_cooperative_matrix` (N=16
+only) behind `TU_BARYCENTRIC`/`TU_COOPMAT`; native timelines behind `TU_NATIVE_TIMELINE`; the P2
+image-to-buffer entrypoint defined rather than missing. **Mesh does not work**: `TU_MESH=1` advertises
+`VK_EXT_mesh_shader` and a mesh pipeline is created successfully, but every dispatch faults the CP at
+address 0. `TU_TASK` accepts a task stage that launches nothing and refuses one that does. Neither
+gate is set by default, so a stock container behaves as the previous release did. The vendor driver
+does not advertise mesh on this A8XX at all, so this is beyond parity rather than behind it.
+
+The build dir relinks on every ninja invocation (the `git_sha1.h` custom target is always dirty), and
+the link is not byte-reproducible even at a fixed commit: two links of `0641c04931` agree on `.text`
+and `.rodata` and differ in 150 bytes of `.dynstr`. The shipped `.so`'s sha256 is therefore the
+authoritative identity, not any earlier build of the same tree.
 
 ## P1 timelines: the first device run's failure (fixed in `fc2efd5abfc`)
 

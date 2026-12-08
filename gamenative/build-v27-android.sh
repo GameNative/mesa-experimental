@@ -25,7 +25,10 @@ OUT_DIR="$BUILD_DIR/out"
 
 NDK="${ANDROID_NDK:-/home/joshua/Android/Sdk/ndk/29.0.14206865}"
 MESA_PYDEPS="${MESA_PYDEPS:-/data/workspace/Hacking/drivers/Adreno-Tools-Drivers/turnip_workdir/pydeps}"
-DRIVER_NAME="${DRIVER_NAME:-GN-Turnip-v27-port}"
+# A self-build must never claim a release number it does not have.  The default
+# carries the commit, so two builds of different trees cannot collide, and
+# packageVersion stays "dev" unless the name ends in -R<n>.
+DRIVER_NAME="${DRIVER_NAME:-GN-Turnip-v27.0.0-dev-$(git -C "$HERE/.." rev-parse --short=10 HEAD 2>/dev/null || echo nogit)}"
 MESA_SYM="${MESA_SYM:-1}"
 MIN_API=28
 
@@ -132,12 +135,12 @@ SO="$INSTALL_DIR/lib/libvulkan_freedreno.so"
 
 header_version="$(awk '$2 == "VK_HEADER_VERSION" {print $3}' include/vulkan/vulkan_core.h)"
 mesa_sha="$(git -C "$SRC_ROOT" rev-parse HEAD)"
-pkg_ver="R2"
+pkg_ver="dev"
 [[ "$DRIVER_NAME" =~ -R([0-9]+)$ ]] && pkg_ver="R${BASH_REMATCH[1]}"
 
 mkdir -p "$OUT_DIR"
 python3 - "$mesa_sha" "$header_version" "$MIN_API" "$OUT_DIR/meta.json" \
-          "$DRIVER_NAME" "Mesa $mesa_sha" "$pkg_ver" <<'PYMETA'
+          "$DRIVER_NAME" "Mesa 27.0.0-devel (git-${mesa_sha:0:10})" "$pkg_ver" <<'PYMETA'
 import json, sys
 from pathlib import Path
 commit, header_version, min_api, output, name, desc, pkg_ver = sys.argv[1:]
@@ -156,6 +159,11 @@ Path(output).write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
 PYMETA
 
 cp "$SO" "$OUT_DIR/libvulkan_freedreno.so"
+# Ship --strip-debug, never --strip-all: DWARF goes, .symtab stays.  The device
+# harnesses (mesh_smoke, cm_smoke, bary_smoke, copyind_smoke) resolve their
+# entry points through .symtab, and a stripped-to-nothing .so makes every one of
+# them report "no vk_icdGetInstanceProcAddr in .symtab" instead of a real answer.
+"$BIN/llvm-strip" --strip-debug "$OUT_DIR/libvulkan_freedreno.so"
 (cd "$OUT_DIR" && rm -f "$DRIVER_NAME.zip" && zip -9 -q "$DRIVER_NAME.zip" libvulkan_freedreno.so meta.json)
 
 log "so:  $SO"

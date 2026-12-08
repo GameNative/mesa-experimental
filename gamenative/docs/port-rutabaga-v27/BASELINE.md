@@ -9,16 +9,16 @@ loads, and three of the drivers below were built by other people or by other ses
 
 ## The three references
 
-| | vendor reference | R2 (previous shipping build) | current tree |
+| | vendor reference | R2 (pre-port shipping build) | R3 (current shipping build) |
 |---|---|---|---|
-| `.so` | `Turnip-Rutabaga-v3/libvulkan_freedreno.so`, installed as `Rutabaga-26.10.10` | `GN-Turnip_v27.0.0-R2.zip` | `build-v27-android/…/libvulkan_freedreno.so` |
-| mesa version | `26.3.0-devel git-b00479181d` | `27.0.0-devel git-55823cb5a4` | `27.0.0-devel git-589542194e` |
-| branch | — (vendor build) | `rutabaga-27.0.0`, before P7/P8 | `rutabaga-27.0.0` |
-| md5 | `781061c5fbde0c349bf29726e5c77140` | `08dd3bac379f3937153a71bb55dc556e` | `c60259cbcab37e8a017394f4c46f0b2d` |
-| BuildID | `f2660cd1a22183b909486c5a88da298507f06a36` | `c62822e4e3a2a2678fe23258ca52119974c217a3` | `a39795d7123b4f7d329ec1b5bf61e3043febb659` |
-| file size | 17 927 672 | 8 436 592 | 67 882 712 (unstripped; the shipped build is stripped and signed by the packaging script) |
-| `.text` | `0x4041a8` | `0x3ea8b8` | `0x3fdad8` |
-| `.rodata` | `0x88928c` | `0x2ec104` | `0x2ff3ec` |
+| `.so` | `Turnip-Rutabaga-v3/libvulkan_freedreno.so`, installed as `Rutabaga-26.10.10` | `GN-Turnip_v27.0.0-R2.zip` | `GN-Turnip_v27.0.0-R3.zip` |
+| mesa version | `26.3.0-devel git-b00479181d` | `27.0.0-devel git-55823cb5a4` | `27.0.0-devel git-0641c04931` |
+| branch | — (vendor build) | `rutabaga-27.0.0`, before P7/P8 | `rutabaga-27.0.0`, after P1–P8 |
+| md5 | `781061c5fbde0c349bf29726e5c77140` | `08dd3bac379f3937153a71bb55dc556e` | `30e8fa7989fd78a7e2783578d42891ec` |
+| BuildID | `f2660cd1a22183b909486c5a88da298507f06a36` | `c62822e4e3a2a2678fe23258ca52119974c217a3` | `35a5d5bdca824b852fdcc8f346f904ca2ae9221b` |
+| file size | 17 927 672 | 8 436 592 | 10 105 176 (stripped with `--strip-debug`, `.symtab` kept) |
+| `.text` | `0x4041a8` | `0x3ea8b8` | `0x3fea00` |
+| `.rodata` | `0x88928c` | `0x2ec104` | `0x2ff3f4` |
 
 The vendor's `.text`/`.rodata` are 3× and 4.6× ours because it carries every chip generation and its
 assertion strings; size comparison between the two is not meaningful. R2 → current is.
