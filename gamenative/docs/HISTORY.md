@@ -42,3 +42,29 @@ hashes; this one resolves the first fold's P6-fix commits to the second.
 
 The tree is byte-identical to the pre-fold tip (`f6320fba7f2`), and each of the
 five builds with zero warnings.
+
+## Third fold: the P5 validation, and the P6 record
+
+Fourteen commits were folded into four on 2026-12-09: the P6 AQE record, the
+baseline and extension diff, P5's validation, and the device verification that
+closed the session. Grouping is by item rather than by date, so the commits are
+ordered P6, P0.2, P5, verification — which is also the order in which their
+files were last touched, so no commit has to be resolved against a later one.
+
+`LOG.md` lands in the last commit as a single block. It is append-only and
+chronological, and splitting it by item would put later entries above earlier
+ones; the price is that the three earlier commits carry code and its reasoning
+apart.
+
+| before | now | commit |
+|---|---|---|
+| `0cfc6b96821` `4c7191f1d83` `9ae3a23e551` `92f6134cd3d` `3147772e33e` `4f7193352b1` | `0090246ebe8` | tu: publish the AQE staging regions, and the two hypotheses the device killed |
+| `a09e65e2217` `1f018ea8dad` | `c61a2c5fe2b` | gamenative/docs: the baseline, and what the vendor actually advertises |
+| `f0f082092ad` `d22f8277483` `9a3a1a01d0a` `4ee876d37a2` | `3848a2df51a` | tu: P5's cooperative-matrix lowering, validated against a CPU reference |
+| `589542194ec` `c94f9cf6518` | `eec1e614d87` | gamenative/docs: device verification on the folded tip, and the session log |
+
+The tree is byte-identical to the pre-fold tip (`c94f9cf6518`), preserved on
+`backup/rutabaga-27.0.0-pre-fold3`. The `src/` tree of the first commit equals
+`4f7193352b1`'s and that of the third equals the tip's, so the two commits that
+carry driver code are the two states that were built and run on the device; the
+second adds no C++ at all.

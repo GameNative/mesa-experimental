@@ -906,3 +906,587 @@ this title (NeuralScale off / layer not installed) rather than in the port.
 
 Caveat to keep: this is one title and one session. The layer must be re-enabled deliberately before
 concluding the layer is safe elsewhere.
+
+---
+
+## 2026-12-08 · P6 · two hypotheses killed on device · `88149c69774`
+
+**G2 device, `mesh-smoke` only, no title.** `MESH-NO-OUTPUT` on every configuration. The fault is
+unchanged and reproducible:
+
+```
+kgsl-3d0: GPU PAGE FAULT: addr = 0  name=meshsmoke drawctxt=12  ctx_type=ANY
+kgsl-3d0: FAULTING BLOCK: CP
+adreno-gen8-gmu: CP | Protected mode error | WRITE | addr=0x0ab1f | status=0x0060ab1f
+```
+
+**The faulting block is the CP, not the shader.** The shader never executes. That alone reorders the
+remaining work: nothing on the shader side can matter until the CP stops faulting.
+
+### killed: "the shader reads its AQE table bases from an uninitialised const slot"
+
+The lowered mesh shader reads T8/T10/T12 from const slots 8/10/12 (`tu_nir_lower_mesh.h:48-50`), and
+nothing in this tree ever writes them — which is open item 3 of `P6-MESH-DECODE.md`, and it looks
+exactly like a shader dereferencing 0. Tested by emitting `CP_LOAD_STATE6` for those six dwords,
+pointing at regions B/C/D inside our own zeroed 34 MiB AQE BO:
+
+```
+[mesh-const-test] c8=0x40018a5000 c10=0x40018f5000 c12=0x40020f5000
+gpufaults 340 -> 342, GPU PAGE FAULT addr = 0, FAULTING BLOCK: CP
+```
+
+The fault did not move. **Killed** — and it is killed for a specific reason, not by luck: the CP
+faults before the shader runs, so a shader-side const can never be the cause of *this* fault. The
+consts are still missing and still need writing (the shader would read 0 the moment it did run), but
+they are the next bug, not this one.
+
+### killed: "region_size = 0 tells the AQE it has no program"
+
+`tu_mesh_aqe_dispatch_fill()` zeroes `region_size` with the comment that the vendor's `total`
+(`0x97d020-0x97d06c`) is undecoded. The vendor's other arm of the same expression is the literal
+`0x1000` (`0x97d078`), so that is a value the vendor itself emits and safe to bracket. Three values
+tried:
+
+| `region_size` | faults | result |
+|---|---|---|
+| `0x800` | +1 | `MESH-NO-OUTPUT` |
+| `0x1000` | +1 | `MESH-NO-OUTPUT` |
+| `0x2000` | +1 | `MESH-NO-OUTPUT` |
+
+**Killed.** Combined with the earlier `sink_addr` bracket (five values, same result), two of the
+packet's three zeroed fields now provably do not change the outcome.
+
+### what this narrows it to
+
+`pipeline+0x2b0` is a `struct tu_draw_state` written at pipeline creation (`0x9e78bc`) and re-emitted
+at draw time as `CP_SET_DRAW_STATE` GROUP_ID 2 — which this tree already does, and the probe confirms
+it is populated:
+
+```
+[mesh-dbg] state iova=0x4000035f80 size=0x2a writeable=0
+```
+
+So the bind is not missing. What is left is the **content** of that prebuilt state: the vendor builds
+it in the function around `0x9e78bc`, and this tree builds its equivalent with `tu6_emit_variant()`
+from the compute-compiled mesh variant. That is the remaining decode — the same `pipeline+0x2b0`
+hypothesis as before, but now with the packet fields and the shader consts excluded by measurement
+rather than by argument.
+
+**Experiments removed.** `TU_MESH_DBG`, `TU_MESH_CONST_TEST` and `TU_MESH_REGION_SIZE` are not in the
+tree; the commit they were built on is unchanged.
+
+## The AQE fault is a program-kind mismatch, not a missing address
+
+The 0x7a packet was re-derived from the vendor emitter (`tu_emit_mesh_dispatch_packet`, 0x97ccb4)
+dword by dword, with an exhaustive immediate scan over all 1,069,647 `.text` instructions to
+settle where the three table addresses could come from. Findings in
+`P6-AQE-CONST-BASES.md`; the two that changed code:
+
+| change | evidence |
+|---|---|
+| packet dword 18 is **hi(A0)**, not a second copy of lo(A0) | `0x97cf94 lsr x10,x10,#32` before the `stp` at 0x97cfa0 |
+| the two staging regions are **real allocations** (A0 at `staging_iova`, A1 at `+w9`), not an opaque heap top that this tree can leave at zero | `0x97cf88 sub x10,x12,w9` and `0x97cf98` store the full 64-bit pair, so the vendor's A0/A1 are adjacent ordinary-memory regions of `w9`/`w10` bytes |
+
+Both are in the tree (a device-lifetime `mesh_aqe_staging` BO, 16 MiB, and a size guard that drops a
+draw whose budgets do not fit). **The device fault did not change.**
+
+```
+GPU PAGE FAULT: addr = 0 group id= 25463 name=meshsmoke drawctxt=12
+CP | Protected mode error | WRITE | addr=0x0ab1f | status=0x0060ab1f
+```
+
+The status word looked like `(value << 16) | register` — `SP_UPDATE_CNTL` (0xab1f) written with
+`0x0060`, which reads exactly like `CS_STATE|CS_UAV` — and that was written up as the cause before
+it was tested. **It is not the cause.** Rebuilding with the mesh stage compiled as a *graphics*
+variant (so its program state emits `SP_VS_*`, in the same draw-state group 2 =
+`TU_DRAW_STATE_VS_BINNING`, which is the slot the vendor uses too) moved the reported register and
+left the high half unchanged:
+
+```
+compute state:  WRITE addr=0x0ab1f (SP_UPDATE_CNTL)   status=0x0060ab1f
+graphics state: WRITE addr=0x0a800 (SP_VS_CNTL_0)     status=0x0060a800
+```
+
+The high half is a fixed error code, not the value being written: a genuine `SP_VS_CNTL_0` write
+carries an instruction length, never `0x60`. So the protected-mode *write* is downstream noise from
+the page fault, and the compute-vs-graphics program state is not what breaks the dispatch. The
+graphics-variant build was reverted; it kept both P8 outcomes (`TASK-REFUSED`, `TASK-ACCEPTED`) and
+still faulted.
+
+The fault itself is unchanged and unexplained by the packet or the program state: the CP reads GPU
+VA 0 on the first dispatch with a non-zero grid, whatever the payload, whatever the staging
+addresses, whatever the program kind.
+
+### The vendor driver does not advertise `VK_EXT_mesh_shader` on this device
+
+```
+vendor .so (Rutabaga 26.10.10, Mesa 26.3.0-devel): 180 extensions, VK_EXT_mesh_shader ABSENT
+our build with TU_MESH=1:                          179 extensions, VK_EXT_mesh_shader present
+```
+
+The symbol table has the whole implementation (`tu_CmdDrawMeshTasksNV<6/7/8>`, `task_aqe_pointer`,
+`mesh_aqe_pointer`, `mesh_aqe_workgroup_offset`, the `mesh_aqe_memory` BO, both AQE perf counters)
+and the driconf knob `tu_disable_mesh_shader`, yet the extension is not advertised on an A8XX. That
+is the first evidence that the vendor's AQE path may be unreachable on this hardware: there is no
+working reference on this device to compare against, and the "rutabaga survives titles because of
+mesh" premise is not supported by what the vendor actually exposes here.
+
+### P6: the address-0 fault is a pointer in the packet, and the docs called that field dead
+
+Re-ran the three mesh-smoke cases on HEAD `9ae3a23e551` (Adreno 830, driver `Mesa 27.0.0-devel`):
+
+```
+plain mesh        RESULT: MESH-NO-OUTPUT   gpufaults +1
+--task            RESULT: TASK-REFUSED -8
+--task-noemit     RESULT: TASK-ACCEPTED  0
+```
+
+An earlier run of the same three in this session reported `PIPELINE-FAILED -8` for `--task-noemit`;
+that came from a stripped `.so` left over from an experiment, not from this tree. At HEAD the P8
+pair is exactly as recorded, and `--task-noemit` only works against an unstripped build: the
+harness resolves `vk_icdGetInstanceProcAddr` through `.symtab`, so `--strip-all` turns every case
+into `no vk_icdGetInstanceProcAddr in .symtab`.
+
+**The program state is not involved.** With `tu_mesh_emit_program_state()` skipped entirely - no
+`CP_SET_DRAW_STATE` for group 2, nothing bound - the dispatch still faults at VA 0. So the fault is
+in the packet, not in what the program state does or does not say.
+
+**The faulting address follows payload dwords 4 and 5.** A temporary `TU_MESH_INJ="i=val;..."`
+override in `tu_emit_mesh_dispatch_packet()` let one build bisect every field that is still zero:
+
+| injection | payload dwords 4,5 | fault address |
+|---|---|---|
+| none | 0, 0 | `0` |
+| `4=stg` | lo(staging), 0 | `0x2118000` |
+| `5=0x1` | 0, 1 | `0x100000000` |
+| `4=stg;5=0x1` | staging as written | `0x102118000` |
+| `4=bo` | lo(aqe bo), 0 | `0xA5000` |
+| `4=@15;5=@16` | A1's own lo/hi | `0x1800001800000` |
+| `4=@18;5=@19` | region B lo/hi | `0x1800000060000` |
+| `4=@24;5=@25` | region D lo/hi | `0x1500000040000` |
+
+Nothing else moves it: injecting `region_size` (p9), the `cmd[0x5734]` byte (p7) or `CONST_100`
+(p6's neighbour) leaves the fault at 0. The pairs above are the ones that also show the high dword
+mattering, i.e. these two dwords are one 64-bit address the CP dereferences.
+
+That contradicts §2.5 of `P6-AQE-CONST-BASES.md` and item 5 of `P6-MESH-DECODE.md`, both of which
+conclude the field is dead because `cmd+0x1a20` has no writer in the vendor `.text`. The negative
+scan is right; the conclusion is not. A field nothing in `.text` writes is a field that is zero in
+the **command buffer**, and a zero pointer is exactly the read at VA 0. "The driver as shipped
+cannot supply it" was the actual finding, and it was recorded as "emit zeros and lose nothing".
+
+Every address tried is unmapped in the CP's page table (`read translation fault`, `nearby memory
+**EMPTY**`). GPU VAs in this process live at `0x40_xxxxx_xxxx` — kgsl logged
+`[0000004002118000 - 0000004003117FFF]` for the staging BO — so a pair built from a low dword alone
+is unmapped by construction and those runs only prove the CP followed the value. The three pairs
+copied out of the packet's own region fields landed on addresses that are unmapped too; whichever
+dwords those copies read, none of them named the staging or AQE BO. So the target of this pointer is
+not any region this tree hands the AQE, and it is not derivable from the packet itself.
+
+Probe removed; tree clean at `9ae3a23e551`.
+
+Open: what the field is. The vendor loads it 64-bit from `cmd+0x1a20` at 0x97ce40 and has no writer,
+so either the writer lives outside `.text` (a computed base the scan did not model) or the vendor
+passes 0 as well - in which case its AQE path would fault identically, which is consistent with
+`VK_EXT_mesh_shader` not being advertised on this A8XX at all.
+
+## The dispatch is reached; what is missing is the program — a device re-run on the current tree
+
+Re-ran the whole mesh/task matrix on a freshly built tip (`88149c69774` + the fix below) after a
+`ninja` regeneration failure had left a stale `.so` in `/data/local/tmp/turnip`. The stale file was
+also the reason an earlier `--task-noemit` run reported `PIPELINE-FAILED -8`: on the real build it is
+`TASK-ACCEPTED`, so P8 was never regressed by the four-commit fold.
+
+| mode | result |
+|---|---|
+| plain mesh | `MESH-NO-OUTPUT` — pipeline created, draw produced nothing |
+| `--task` (launch 1,1,1) | `TASK-REFUSED -8` — the designed refusal |
+| `--task-noemit` | `TASK-ACCEPTED` — lowered, compiled, pipeline created |
+| no `TU_MESH` | `NO-MESH-EXTENSION` |
+
+**The group-2 descriptor counted 3 dwords while the state is 42.** `tu_mesh_emit_program_state()`
+emitted `CP_SET_DRAW_STATE__0_COUNT(3)` — a literal. The vendor takes that field from the draw
+state's own size (`cmd[0x1998] & 0xffff`, 0x97c5d0/0x97c5d4), and `tu_draw_state.size` is already in
+dwords (`tu_cs.h:293`), so the literal only ever bound a 3-dword prefix of the mesh program. Fixed to
+`COUNT(state->size)`; the descriptor now reads `flags=0261002a` (count 42). This did not clear the
+fault on its own, but a 3-dword prefix of a 42-dword program state is not a program.
+
+**Two controls taken on the current build:**
+
+1. `TU_GRID=0` (workgroup counts 0,0,0) → `gpufaults` unchanged, no dmesg fault. `TU_GRID=1` → exactly
+   one `GPU PAGE FAULT: addr = 0 ... FAULTING BLOCK: CP (read translation fault)`. So the packet *is*
+   executed, the fault needs a non-zero grid, and it is one fault per dispatch.
+2. The three zeros at packet dwords 4..6 (`cmd+0x1a20`, the field the vendor loads 64-bit at 0x97ce40)
+   are **not** dereferenced: writing `0x40000000` into them still faults at address 0, not at
+   `0x40000000`. That contradicts the reading recorded above that "these two dwords are one 64-bit
+   address the CP dereferences" — the earlier probes varied the value but never measured the faulting
+   address against a *known unmapped* address, so they could not tell following from ignoring.
+
+**What that leaves.** With the grid at zero the stream is clean; with a non-zero grid the CP fetches
+from 0. Nothing in the packet names the program (`P6-MESH-DECODE.md` §B3), and the packet's pointer
+fields are not followed, so the address is not in the packet. The program bound into group 2 is this
+tree's *compute* variant state, while the vendor binds a prebuilt blob built at pipeline create
+(`pipeline+0x2b0`, `P6-DRAW-BEGIN.md` §6.2). A workgroup that starts and then fetches from 0 is what a
+missing program address looks like — the AQE executes the mesh stage as a vertex-style program, and
+`SP_VS_INSTR_ADDR` is whatever the last draw left there, i.e. zero in this test.
+
+Next step is therefore not another packet probe: it is to bind the mesh stage's program in the form
+the AQE executes it, which means decoding the vendor blob's register set (the `0xafd58`/`0xafd60`
+`.rodata` pair it memcpy's is the start of that list) rather than reusing `tu6_emit_variant()`'s
+compute output.
+
+`gamenative/tests/mesh-smoke` gained `TU_GRID` for control runs: `TU_GRID=0` emits a zero grid, which
+is the clean baseline every dispatch probe should be measured against.
+
+## The vendor keeps its symbols, the AQE is loaded at boot, and neither explains the fault
+
+Three pieces of evidence gathered after the stale-`.so` incident, all of them narrowing P6 without
+clearing it. The tree is unchanged: nothing below needed a code change that survived testing.
+
+**The vendor `.so` is not stripped.** `llvm-objdump --syms` on `Turnip-Rutabaga-v3` resolves the
+whole internal symbol table, demangled, with sizes. Earlier decode work in this port treated it as a
+flat `.text` scan and rebuilt structure from addresses; that was unnecessary. What the names establish:
+
+```
+0x94a0a0  tu_CmdDrawMeshTasksEXT<chip8>            0xe0
+0x94a180  tu_CmdDrawMeshTasksIndirectEXT<chip8>    0x12c
+0x94a2ac  tu_CmdDrawMeshTasksIndirectCountEXT<chip8> 0x2f8
+0x97c438  tu_mesh_draw_begin<chip8>                0x64c
+0x97ca84  tu_emit_mesh_view_state<chip8>           0x230
+0x97ccb4  tu_emit_mesh_dispatch_packet<chip8>      0x3f8
+0x97d0ac  tu_mesh_draw_end<chip8>                  0x194
+```
+
+Two things follow. First, the opcode-0x7a emitter really is the vendor's **mesh** path and not some
+ray-tracing path that happens to build a similar packet - `tu_mesh_draw_begin<chip8>` is called only
+from the three `CmdDrawMeshTasks*` instantiations, and P6's reading of the packet stands on the right
+function. Second, there is **no AQE initialisation function in the vendor driver at all**: the only
+AQE-named symbols are NIR helpers (`mesh_aqe_pointer`, `task_aqe_pointer`, `aqe_global_workgroup_index`,
+`aqe_udiv`). Whatever the AQE needs to be armed is the kernel's job.
+
+**The kernel does arm it.** A reboot was taken to capture bring-up, because the ring buffer on this
+device only holds ~50 minutes of a 130-hour uptime. At 3.579s kgsl loads, in order:
+
+```
+kgsl-3d 3d00000.qcom,kgsl-3d0: BDF file :/vendor/firmware/gen80000_sqe.fw
+kgsl-3d 3d00000.qcom,kgsl-3d0: BDF file :/vendor/firmware/gen80000_aqe.fw
+adreno-gen8-gmu 3d37000.qcom,gmu: BDF file :/vendor/firmware/gen80000_gmu.bin
+kgsl-3d 3d00000.qcom,kgsl-3d0: BDF file :/vendor/firmware/gen80000_zap.mbn
+```
+
+with `gen8_hwsched_probe` in the call chain, i.e. this device is hwsched and `gen8_hfi_send_feature_ctrl(..., HFI_FEATURE_AQE, 1, 0)`
+runs as part of it. So `CP_AQE_INSTR_BASE_0/1` (0x0818/0x081a on A8XX) are programmed by the KMD, and
+the dispatch's read of VA 0 is **not** a missing AQE program fetch. It is a data descriptor the AQE
+dereferences with no address supplied. That retires the "bind the program in the form the AQE executes
+it" hypothesis that the previous entry left as the next step.
+
+The scope is worth recording while it is fresh: per the upstream `drm/msm` AQE patches, AQE is the
+"Application Qrisc Engine", a dedicated core inside CP that "aides in Raytracing related workloads",
+and its work buffer reaches it as a GMU memdesc (`HFI_MEMKIND_AQE_BUFFER`), allocated in the firmware
+domain. No userspace handle to it, and no AQE register a Vulkan driver writes.
+
+**`ctx_type` is not the difference either.** The vendor control dump and ours differed in exactly one
+field after the hang: `ctx_type VK` against `ctx_type ANY`. Our draw context is created with
+`SAVE_GMEM|NO_GMEM_ALLOC|PREAMBLE` and no type; `KGSL_CONTEXT_TYPE_VK` (5, bits 20..24) is what the
+vendor sets. Tested rather than assumed:
+
+| build | fault dump | result |
+|---|---|---|
+| `ctx_type ANY` (HEAD) | `ctx_type=ANY`, `fault @ 0` | `MESH-NO-OUTPUT`, `gpufaults` +1 |
+| `ctx_type VK` (`TYPE_VK << TYPE_SHIFT` added) | `ctx_type=VK`, `fault @ 0` | `MESH-NO-OUTPUT`, `gpufaults` +1 |
+
+Byte-identical fault, one fault per dispatch. The change was reverted: it is what the vendor does, but
+there is no evidence it buys anything and it would alter context behaviour for every title.
+
+**Where that leaves P6.** The remaining unknown is a descriptor whose address the AQE reads from
+hardware state the driver cannot see or set: not the packet (every payload field bracketed, and dwords
+4..6 are not dereferenced - `0x40000000` in them still faults at 0), not the program state (faults with
+`CP_SET_DRAW_STATE` skipped), not the program kind (compute and graphics variants fault identically),
+not the staging or AQE BOs (real allocations, no address changes anything), and not the context type
+(above). Progress now needs either kernel-side visibility (root, or a snapshot that names the faulting
+pipe: `HWFAULTAQE0/1` exist as separate CP pipes on gen8) or Qualcomm's AQE programming sequence, which
+is in neither the vendor's `.text` nor its `.rodata`. No further packet probe substitutes for that.
+
+## 2026-12-08 — re-verification on `88149c69774`, and the 16 KiB the fault sits next to
+
+Re-ran the whole device gate against a fresh (unstripped) build of the folded tip, on the connected
+Odin 3, because the tree had been refolded 18 → 4 commits and nothing had been measured since:
+
+| mode | result |
+|---|---|
+| plain mesh | `MESH-NO-OUTPUT`, `gpufaults` +1 |
+| `--task` | `TASK-REFUSED -8` |
+| `--task-noemit` | `TASK-ACCEPTED` |
+| no `TU_MESH` | `NO-MESH-EXTENSION` |
+
+That matches `BASELINE.md` row for row, so the fold changed nothing. Worth recording separately: the
+**first** run of the session reported `PIPELINE-FAILED -8` for `--task-noemit`, which `BASELINE.md`
+already names as the stripped-`.so` phantom — the file pushed was a 19:15 build predating the fold,
+and `meshsmoke` reads `.symtab`, so the harness had no `vk_icdGetInstanceProcAddr`. Second sighting of
+the same trap; still no code involved.
+
+**The program-binding hypothesis, re-tested and retired once more.** `P6-DRAW-BEGIN.md` §9.4 leaves
+open whether the mesh stage is bound with `SP_VS_*` or `SP_CS_*`, i.e. whether the AQE launch looks
+for its program in the graphics VS draw-state group rather than group 2. Probe: emit the same
+`mesh_shader->state` a second time as `TU_DRAW_STATE_VS` before the packet.
+
+| build | result |
+|---|---|
+| group 2 only (HEAD) | `MESH-NO-OUTPUT`, `fault @ 0`, `gpufaults` +1 |
+| group 2 + VS group (probe) | `MESH-NO-OUTPUT`, `fault @ 0`, `gpufaults` +1 |
+
+Identical. The launch is not reading a program out of either draw-state group, so §9.4's question is
+moot for the fault — it matters for rasterisation, not for the dispatch. Probe reverted.
+
+**New evidence: the fault's "nearby memory" is a 16 KiB GMU allocation, and kgsl names it.** The
+fault dump this time carried more than the previous entries quoted:
+
+```
+kgsl: GPU PAGE FAULT: addr = 0 ... FAULTING BLOCK: CP
+kgsl: <- fault @ 0000000000000000
+kgsl: [0000000004C00000 - 0000000004C03FFF]   (pid = …) (any(0))
+kgsl: BV: rb 005c/008f ib1 0000000004C00000/0000
+```
+
+0x4000 is 16 KiB, and `(any(0))` marks a non-user allocation, so this is not one of the dispatcher's
+own BOs. `/sys/kernel/debug/kgsl/kgsl-3d0/globals` on this unit is **world-readable** and lists the
+memdescs; it contains exactly one 16 KiB entry:
+
+```
+0x0000000000000000-0x0000000000000000            16384 pw--- GMU AQE BUFFER
+```
+
+That is the `HFI_MEMKIND_AQE_BUFFER` the previous entry inferred from the upstream `drm/msm` patches,
+observed on the device rather than from source. So the read at VA 0 happens in the AQE pipe, next to a
+GMU-domain 16 KiB work buffer the driver can neither map nor write, and whose contents it cannot see.
+This is corroboration of "the AQE dereferences a descriptor whose address is not supplied", not a new
+lever: the file lists memdescs, not registers, and every address column reads zero.
+
+**Still no kernel-side visibility.** `su` is absent on this unit (uid 2000/shell) and kgsl exposes no
+register file under debugfs, so the `HWFAULTAQE0/1` pipe status that would name the failing sub-pipe
+remains unreadable. P6's blocker is unchanged and external: root, or Qualcomm's AQE programming
+sequence.
+
+### 2026-12-08 — mesh-smoke re-run on the folded tip, and the vendor's extension list
+
+Device came back online, so the three `mesh-smoke` cases were re-run against a **fresh build of
+`589542194e`** (`sha256` of the unstripped `.so` `c60259cb…`, stripped with `--strip-debug` — `--strip-all`
+removes the `.symtab` the harness resolves `vk_icdGetInstanceProcAddr` through, and a leftover stripped
+`.so` in `/data/local/tmp/turnip` reproduces the phantom `PIPELINE-FAILED -8` this file already warns
+about):
+
+| mode | result | `gpufaults` |
+|---|---|---|
+| plain mesh | `MESH-NO-OUTPUT` — pipeline ok, draw produced nothing | index 1 **+1** (`GPU PAGE FAULT: addr = 0`, `FAULTING BLOCK: CP`) |
+| `--task` | `TASK-REFUSED -8` — the designed refusal | unchanged |
+| `--task-noemit` | `TASK-ACCEPTED` — lowered, compiled, pipeline created | unchanged |
+
+So the folded history behaves exactly as the pre-fold tree did, and `--task-noemit` still creates: the
+regression this run appeared to show was the stale artefact, not the fold.
+
+**New: the extension lists, diffed on the device.** `mesh-smoke … --exts` now dumps the raw list, which
+makes the vendor's own feature set checkable instead of assumed:
+
+```
+vendor 180   ours 178 (179 with TU_MESH=1, 180 with TU_MESH=1 TU_COOPMAT=1)
+vendor-only : VK_KHR_cooperative_matrix, VK_KHR_fragment_shader_barycentric, VK_EXT_frame_boundary,
+              VK_EXT_astc_decode_mode, VK_EXT_depth_range_unrestricted, VK_EXT_fragment_shader_interlock
+ours-only   : VK_EXT_mesh_shader, VK_EXT_conservative_rasterization, VK_EXT_hdr_metadata,
+              VK_QCOM_rotated_copy_commands, VK_VALVE_buffer_device_address_allocation_alignment
+```
+
+**The vendor does not advertise `VK_EXT_mesh_shader`.** That is the single most useful fact this session
+produced about P6: the driver the port is measured against does not expose the feature, so nothing
+running on GameHub's stack can reach a mesh pipeline through it, and our AQE fault cannot be A/B'd
+against the reference (there is no working reference path to compare with). It also explains why the
+`pipeline+0x2b0` blob's content was never decoded anywhere online: the path is unexercised vendor code.
+
+The same diff points the opposite way for P4/P5: the vendor **does** ship `VK_KHR_cooperative_matrix` and
+`VK_KHR_fragment_shader_barycentric`, and we ship neither by default — coopmat is behind `TU_COOPMAT`,
+and barycentric has no advertisement at all despite `ir3_nir_lower_barycentric_coord_at_offset` being in
+`ir3_nir.c`. Those two, not mesh, are the port's remaining parity gaps. Recorded in `BASELINE.md` §"What
+the vendor actually advertises".
+
+## 2026-12-09 — P5: the cooperative-matrix gate, and six bugs it was hiding
+
+P5 had never produced a number. The pass compiled, the extension advertised, the twelve
+`VkCooperativeMatrixPropertiesKHR` rows were right, and nothing had ever executed a matrix multiply.
+`gamenative/tests/cm-smoke/` now does: one workgroup of one subgroup, `coopmat<float, Subgroup, 64, …>`
+A/B/C in the advertised 64x16x8 float32 shape, integer-valued inputs so any deviation is the
+lowering's, and a CPU reference compared element by element. The output buffer is pre-filled with
+NaN, so an element the shader never wrote cannot look like a correct zero.
+
+It took six fixes to get one correct answer. Every one of them was in code that had never run.
+
+| # | defect | symptom on device |
+|---|---|---|
+| 1 | `nir_def_replace()` already removes the producer; the pass then called `nir_instr_remove()` a second time, doubly-unlinking sources | SIGSEGV in `nir_instr_remove_v` <- `lower_cmat_intrinsics`; probe showed `badsrc=2` on the first removed instruction |
+| 2 | retyping a variable to `shared` left every deref naming it still `function_temp` | NIR lowered the store as a *scratch* store against a shared deref; ir3 rejected it in `ir3_get_src_shared` |
+| 3 | the description map is keyed by the deref **instruction**, but `cmat_desc_for()` searched it with the deref's result **def** — different pointers, so every lookup missed | `@cmat_muladd` survived to ir3, which has no case for it |
+| 4 | `nir_barrier(b, SCOPE_NONE, …)` asks for no *execution* barrier, and `ir3_compiler_nir.c` only emits `bar.sync` when `exec_scope >= SCOPE_WORKGROUP` | all eight barriers were no-ops: lanes read shared before their neighbours wrote it |
+| 5 | `lower_cmat_insert` read `(dst, index, value)`; the real order is `(dst, value, src matrix, index)`, and the op must copy the source matrix with one element replaced | the matrix was left holding *address bits*: zeros and infinities, `1012 of 1024 elements wrong` |
+| 6 | `lower_cmat_extract` computed `k = lane + index * subgroup_size`, double-striding an index the shader had already strided | a full read-back came out permuted, each element shifted by 64 times its own low bits |
+
+Fixes 1, 3, 5 and 6 are the same class of mistake — a guess about an operand convention that nothing
+had ever contradicted, because nothing had ever run. Fix 4 was invisible in the NIR: the barrier
+instruction was present and correctly formed, and only ir3's scope test gave it meaning.
+
+**Measured, on the Odin 3 (Adreno 830), driver `27.0.0-devel`, `TU_COOPMAT=1`:**
+
+```
+RESULT: COOPMAT-OK  64x16x8 float32 muladd is correct
+  0 of 1024 elements wrong, worst |error| 0
+```
+
+Bit-exact against the CPU reference, not merely close — the inputs are integers and every product is
+exact in f32. The isolation probe agrees: a matrix written and read back through the lowered path
+returns 0 of 512 and 0 of 128 elements wrong (before fix 6: 468 of 512).
+
+Six diagnostics were added and deleted within the item, so none of them exist in history: a
+`nir_instr_remove` use-list check, the pass-entry and end-of-pass `nir_print_shader` dumps, a
+post-shared-lowering dump, a `nir_validate_shader` call, and a shared-variable offset table.
+
+What this does **not** cover: `transpose`, `convert`, `unary_op`, `binary_op`, `scalar_op`, `bitcast`
+and `get_coordinate` are unexercised. Fixes 5 and 6 were both found by running *copies* and *element
+accesses*, which every one of those ops also uses, and neither was visible by reading the code. The
+remaining seven are audited against the radv and lavapipe reference lowerings, not measured.
+
+
+## 2026-12-09 — the audit's one finding: `cmat_load`/`cmat_store` never lowered
+
+The reference audit against radv, lavapipe and panvk came back clean on the twelve lowerings it was
+asked about, and found one defect of the same class outside them, in the dispatch:
+
+```c
+struct hash_entry *entry = _mesa_hash_table_search(
+   desc_map, nir_src_as_deref(intr->src[is_load ? 1 : 0]));
+```
+
+The description map is keyed by the **cmat-typed** deref. That is `src[0]` for every intrinsic here
+except `cmat_store`, where the memory deref takes slot 0 and the matrix is at `src[1]`. Keying on
+`is_load` is therefore right for the twelve ops that follow and backwards for the two this lookup
+exists to serve: for a load it searched `src[1]`, for a store `src[0]`, both of which are the memory
+deref, which is never cmat-typed. The search missed, `continue` was taken, and the intrinsic reached
+ir3, which has no case for it — the same "wrong deref, silent skip" shape as the description-map
+defect found the same night. Fixed to `is_store ? 1 : 0`.
+
+Keeping `is_load` was not merely wrong, it was *load-bearing* wrong: correcting it to `is_load ? 0 : 1`
+fixes load and store and breaks the other twelve, which is exactly what the first attempt did — the
+pipeline segfaulted in `emit_intrinsic` -> `ir3_get_src_maybe_shared` until the expression was keyed
+on `is_store`. That failure is the useful evidence here: a lookup that misses leaves the intrinsic in
+place and ir3 dies on it, so the crash is the signature of a miss, not of a bad lowering.
+
+**Not device-verified.** `cm-smoke`'s shader fills its matrices elementwise, so it emits no
+`OpCooperativeMatrixLoadKHR`/`StoreKHR` and never reaches these two. The fix rests on the operand
+order the producer writes (`vtn_cmat.c:137`, `nir_cmat_load(&b, &dst->def /*matrix*/, ptr, stride)`)
+and that lavapipe reads (`lvp_nir_lower_cooperative_matrix.c:200`, `src[!is_load]`), which agrees.
+A shader using the load/store path would still be the first real test of it.
+
+
+## 2026-12-09 (2) — the load/store path measured, and 64x64 does not fit
+
+Two questions, both answered on the device.
+
+**`coopMatLoad`/`coopMatStore` now passes**, and getting there took two more fixes, both structural
+rather than arithmetic:
+
+- The pass ran *after* `nir_lower_explicit_io(nir_var_mem_ubo | nir_var_mem_ssbo)`, by which point a
+  cooperative load's memory operand is an address value, not a deref. `nir_src_as_deref()` returned
+  null and `lower_cmat_load_store` dereferenced it: SIGSEGV at `fault addr 0x3c`, symbolized to
+  `lower_cmat_store` line 180. The pass now runs before the push-const/ubo/ssbo block as well as
+  before the shared one — it needs raw pointers for both.
+- Moving it exposed a second one: `deref_root_var()` walked `parent.ssa` without checking for null,
+  which is common before IO lowering. It now stops at a parentless `deref_cast`, and the lifetime
+  scan skips a deref it cannot attribute to a variable.
+
+The operand-order fix from the previous entry was necessary but not sufficient: it made the lookup
+correct for an intrinsic that never reached the code.
+
+**64x64 float32 does not fit, and the failure was killing the process.** `M=64 N=64 K=8` measures
+**57 344 B** of shared memory against a **32 768 B** limit; `N=32` measures **33 792 B**. The cost is
+the matrix operand three times over — the operand, the destination of the producing op, and the
+elementwise temporary the frontend inserts between them — so it scales as
+`3 * (M*K + K*N + M*N) * element size`, which predicts 19 968 B for 64x16x8 and 33 792 B for 64x32x8
+exactly as measured.
+
+Over budget, ir3 does not return an error: it finds it cannot fit one workgroup's waves and calls
+`exit(1)` (`ir3.c`, "Compute shader … which has workgroup barrier cannot be used"). The harness saw
+exit status 1 with no tombstone, no logcat entry, and no GPU fault — a process death that looks like
+a bug in the test. A title that trusted the property list would have lost its process the same way.
+
+So `tu_GetPhysicalDeviceCooperativeMatrixPropertiesKHR` now advertises only shapes that fit, using
+that formula. The list went from twelve rows to **four**, all `N=16`: the same four component-type
+combinations as before (f16 K=16, f32 K=8, sint8 K=32, uint8 K=32). Measured after the change:
+
+```
+n=16 elementwise  : RESULT: COOPMAT-OK  64x16x8 float32 muladd is correct (elementwise)
+n=16 load/store   : RESULT: COOPMAT-OK  64x16x8 float32 muladd is correct (coopMatLoad/Store)
+n=32 elementwise  : RESULT: NO-MATCHING-SHAPE
+n=64 elementwise  : RESULT: NO-MATCHING-SHAPE
+```
+
+`N=32` and `N=64` are now refused honestly instead of killing the caller. Recovering them needs the
+accumulator and the muladd destination to share storage — element *k* is read and written by the same
+lane, so it is legal in principle, but the frontend's copy chain hides that from a lifetime pass that
+only sees overlapping ranges. That is a change to the muladd lowering, not to the advertisement.
+
+The vendor advertises `N=64`. We now do not, and that is a parity gap we chose rather than one we
+inherited: theirs presumably spills or decomposes somewhere our shared-array design does not.
+
+## 2026-12-09 (3) — PBZ on the folded tip: 48 minutes, then a preemption fault
+
+Ran the whole current tree (13 commits above the last release) in PBZ on the Odin 3, with the
+container's shipping config untouched: `vkd3dLevel=12_1`, `VKD3D_SHADER_MODEL=6_6`,
+`TU_DEBUG=noconform`, no `TU_MESH`/`TU_TASK`, NeuralScale off, LSFG off. The driver in the slot was
+verified by sha256 against the build and by the version string it reports at runtime:
+`Mesa 27.0.0-devel (git-4ee876d37a)`, i.e. exactly HEAD.
+
+**Everything that the thirteen commits could have broken, they did not.**
+
+| | baseline (`fa7eae3ced4`) | this run (`4ee876d37a`) |
+|---|---|---|
+| precache peak maps | 46 793 | **47 957** (+2.5 %) |
+| gameplay maps | flat | **flat, ~52 000**, no growth over 40 min |
+| open-world gameplay | 31–37 fps, GPU 98 % | **30.0 fps, GPU 99 %, 1100 MHz** |
+| extension count | 178 | 178 |
+| GPU faults during the run | 0 | **0** until the hang below |
+
+The map counts are the load-bearing number: 517 new VMAs a minute was the PBZ failure before the
+suballocator chunk growth, and this run shows a level-entry ramp to 52 229 followed by forty minutes
+of flat count. Nothing is leaking.
+
+Two scenes were measured, and the difference between them matters more than either number: a waterfall
+and fog area renders **13.4 fps** and an open-world area **30.0 fps**, both at GPU 99 % and the GPU
+clock pinned at 1100 MHz. The earlier "31–37 fps" baseline was the open-world kind of scene, so the
+frame rate has not regressed — the low number is the workload.
+
+**The hang is still there, and it is not NeuralScale.**
+
+At 48 min 20 s of uptime the GPU faulted and the container was torn down 27 s later with
+`LOW_MEMORY` (lmkd). The kernel says exactly what happened, and it is a different line from the
+`GPU PAGE FAULT: addr = 0` we chased through P6:
+
+```
+adreno-gen8-gmu: Preemption Fault: cur=2 R/W=0x118/0x969, next=1 R/W=0x154f/0x1631
+kgsl kgsl-3d0: Fault id:2 and GX is ON
+kgsl kgsl-3d0: GameThread[4441]: ctx 17 ctx_type ANY ts 842939 policy 2
+kgsl kgsl-3d0: status 00880005 gfx_status 00880004 gfx_br_status 00880004 gfx_bv_status 00880004
+kgsl kgsl-3d0: BR: rb 0118/0969 ib1 000000000F248000/0354 ...
+kgsl kgsl-3d0: BV: rb 0114/0969 ib1 000000000B108000/0000 ...
+```
+
+`Preemption Fault` with `policy 2`, and no page-fault line at all: the CP tried to switch contexts and
+could not, rather than addressing memory it should not. The `status 00880005 / gfx_status 00880004`
+dwords are byte-identical to the ones the vendor driver produced under the same test, which is why
+this is now looked at as a class of its own rather than as a continuation of the P6 AQE work.
+
+**And the layer was absent.** `logcat` over the whole run contains zero mentions of
+`neuralscale`, `nvngx`, `libVkLayer`, `dlss`, `xess` or `fsr3`. That corrects the earlier conclusion:
+the NeuralScale layer explains the *fast* hangs — it parks the BV thread with an unsignalled fence
+within minutes — but it is not the only trigger. A no-layer run reaches the same preemption fault
+after about fifty minutes. The layer makes it happen sooner; it does not cause it.
+
+Not yet answered: whether the preemption fault is a function of run time, of the area the player
+walked into, or of one particular submission. The BR/BV ring positions (`rb 0118/0969` for both)
+would be the place to start — a ring position that matches on both pipes says the fault is at a
+specific point in the stream, not a random clock.

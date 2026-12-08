@@ -274,6 +274,13 @@ Until one of those is settled the packet still faults, and `sink_addr` cannot be
 pinned either: it is `heap_top - primitive_size` in the vendor, and with
 `primitive_size` non-zero the value depends on which of those readings is right.
 
+**Retired 2026-12-08:** binding the mesh program where the AQE might look for it —
+the mesh stage's draw state emitted a second time as `TU_DRAW_STATE_VS` alongside
+group 2 — leaves the fault byte-identical (`fault @ 0`, one fault per dispatch). So
+the launch is not reading a program out of either draw-state group, and
+`P6-DRAW-BEGIN.md` §9.4's `SP_VS_*`-vs-`SP_CS_*` question is moot for the fault. It
+still matters for rasterisation, if the dispatch ever runs. Do not re-run this probe.
+
 ### The packet executes; what is missing is outside it
 
 Bisecting the payload by dword (empty tail, then one field group at a time,
