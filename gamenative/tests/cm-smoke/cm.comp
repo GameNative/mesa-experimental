@@ -1,0 +1,72 @@
+#version 450
+// One cooperative-matrix multiply-add, in the shape the driver advertises
+// (VkCooperativeMatrixPropertiesKHR: M=64, K=8, float32 A/B/C, scope
+// Subgroup), row-major throughout, one workgroup of one subgroup.
+//
+// Two ways in and out, selected at compile time:
+//
+//   CM_LOADSTORE=0  element at a time through the matrix subscript.  glslang
+//                   expands that to insert/extract chains, which is the path
+//                   that exercises the copy and element-access lowerings.
+//   CM_LOADSTORE=1  coopMatLoad/coopMatStore, i.e. OpCooperativeMatrixLoadKHR
+//                   and friends -- a separate lowering that resolves its
+//                   matrix from a different operand slot.
+//
+// Both have to work; the first is not a substitute for the second.
+//
+// Element access is the single-index form: GLSL's cooperative matrix types are
+// subscriptable with one linear index only (two-index access does not parse in
+// glslang 16). Row-major linear order is the assumption the CPU reference in
+// cm_smoke.c makes; a mismatch would be the first thing to question it with.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_KHR_shader_subgroup_basic : require
+
+#ifndef CM_N
+#define CM_N 16
+#endif
+#ifndef CM_LOADSTORE
+#define CM_LOADSTORE 0
+#endif
+
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) buffer BA { float a[]; };
+layout(set = 0, binding = 1) buffer BB { float b[]; };
+layout(set = 0, binding = 2) buffer BC { float c[]; };
+
+const int M = 64;
+const int N = CM_N;
+const int K = 8;
+
+void main()
+{
+    coopmat<float, gl_ScopeSubgroup, M, K, gl_MatrixUseA> mA;
+    coopmat<float, gl_ScopeSubgroup, K, N, gl_MatrixUseB> mB;
+    coopmat<float, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator> mC;
+
+    const int lane = int(gl_SubgroupInvocationID);
+    const int nlanes = int(gl_SubgroupSize);
+
+#if CM_LOADSTORE
+    coopMatLoad(mA, a, 0, K, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(mB, b, 0, N, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(mC, c, 0, N, gl_CooperativeMatrixLayoutRowMajor);
+#else
+    for (int i = lane; i < M * K; i += nlanes)
+        mA[i] = a[i];
+    for (int i = lane; i < K * N; i += nlanes)
+        mB[i] = b[i];
+    for (int i = lane; i < M * N; i += nlanes)
+        mC[i] = 0.0;
+#endif
+
+    mC = coopMatMulAdd(mA, mB, mC);
+
+#if CM_LOADSTORE
+    coopMatStore(mC, c, 0, N, gl_CooperativeMatrixLayoutRowMajor);
+#else
+    for (int i = lane; i < M * N; i += nlanes)
+        c[i] = mC[i];
+#endif
+}

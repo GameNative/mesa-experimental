@@ -122,9 +122,12 @@ static bool
 lower_cmat_length(nir_builder *b, nir_intrinsic_instr *intr,
                   struct glsl_cmat_description desc, unsigned subgroup_size)
 {
+   /* nir_def_replace() removes the producing instruction itself.  Removing it
+    * a second time doubly-unlinks its sources and corrupts the use list, which
+    * later crashes inside nir_instr_remove_v() on an unrelated instruction.
+    */
    nir_def_replace(&intr->def,
                    nir_imm_int(b, cmat_local_count(desc, subgroup_size)));
-   nir_instr_remove(&intr->instr);
    return true;
 }
 
@@ -134,18 +137,21 @@ lower_cmat_get_coordinate(nir_builder *b, nir_intrinsic_instr *intr,
                           unsigned subgroup_size)
 {
    nir_def *index = intr->src[0].ssa;
-   nir_def *lane = nir_load_subgroup_invocation(b);
-   nir_def *k = nir_iadd(b, lane, nir_imul_imm(b, index, subgroup_size));
+
+   /* `index` is the element index, the same convention cmat_extract uses: the
+    * shaders stride their own loops by the subgroup size, so adding lane
+    * ownership here again addresses an element a different lane owns.
+    */
+   (void) subgroup_size;
 
    /* desc.rows/cols are the logical dimensions of the matrix operand (M x K for
     * an A operand, K x N for B, M x N for C), so the coordinate comes straight
     * out of the flattened index and no transposition applies here.
     */
-   nir_def *row = nir_udiv_imm(b, k, desc.cols);
-   nir_def *col = nir_umod_imm(b, k, desc.cols);
+   nir_def *row = nir_udiv_imm(b, index, desc.cols);
+   nir_def *col = nir_umod_imm(b, index, desc.cols);
 
    nir_def_replace(&intr->def, nir_vec2(b, row, col));
-   nir_instr_remove(&intr->instr);
    return true;
 }
 
@@ -252,12 +258,16 @@ lower_cmat_extract(nir_builder *b, nir_intrinsic_instr *intr,
 {
    nir_deref_instr *src = nir_src_as_deref(intr->src[0]);
    nir_def *index = intr->src[1].ssa;
-   nir_def *lane = nir_load_subgroup_invocation(b);
 
-   nir_def *k = nir_iadd(b, lane, nir_imul_imm(b, index, subgroup_size));
+   /* `index` is the element index the shader asked for, not a per-lane
+    * iteration count.  Applying the ownership formula here a second time made
+    * every lane read lane + 64*index instead of index -- an element a different
+    * lane owns -- so a matrix read back through this path came out permuted,
+    * each element shifted by 64 times its own low bits.
+    */
+   (void) subgroup_size;
 
-   nir_def_replace(&intr->def, cmat_load_element(b, src, k));
-   nir_instr_remove(&intr->instr);
+   nir_def_replace(&intr->def, cmat_load_element(b, src, index));
    return true;
 }
 
@@ -265,14 +275,40 @@ static bool
 lower_cmat_insert(nir_builder *b, nir_intrinsic_instr *intr,
                   struct glsl_cmat_description desc, unsigned subgroup_size)
 {
+   /* The operand order is the one nir_cmat_insert() builds and both the radv
+    * and lavapipe lowerings read: (dst, element, src matrix, index).  This
+    * pass had src[1] as the index and src[2] as the value, so it dropped the
+    * source matrix entirely and stored a *deref* as if it were a value -- after
+    * explicit-IO lowering that deref is the shared address constant, and the
+    * matrix was left holding address bits instead of elements.
+    */
    nir_deref_instr *dst = nir_src_as_deref(intr->src[0]);
-   nir_def *index = intr->src[1].ssa;
-   nir_def *value = intr->src[2].ssa;
+   nir_def *value = intr->src[1].ssa;
+   nir_deref_instr *src = nir_src_as_deref(intr->src[2]);
+   nir_def *index = intr->src[3].ssa;
+
+   nir_barrier(b, SCOPE_WORKGROUP, SCOPE_WORKGROUP, NIR_MEMORY_ACQ_REL,
+               nir_var_mem_shared);
+
    nir_def *lane = nir_load_subgroup_invocation(b);
+   const unsigned length = cmat_local_count(desc, subgroup_size);
 
-   nir_def *k = nir_iadd(b, lane, nir_imul_imm(b, index, subgroup_size));
+   for (unsigned i = 0; i < length; ++i) {
+      nir_def *k = owned_element_index(b, lane, i, subgroup_size);
 
-   cmat_store_element(b, dst, k, value);
+      /* The result is the source matrix with one element replaced, so every
+       * element is copied and the one whose linear index matches takes the new
+       * value.  Exactly one (lane, i) pair owns each index, so the replace is
+       * single-writer.
+       */
+      nir_def *v = nir_bcsel(b, nir_ieq(b, k, index), value,
+                             cmat_load_element(b, src, k));
+      cmat_store_element(b, dst, k, v);
+   }
+
+   nir_barrier(b, SCOPE_WORKGROUP, SCOPE_WORKGROUP, NIR_MEMORY_ACQ_REL,
+               nir_var_mem_shared);
+
    nir_instr_remove(&intr->instr);
    return true;
 }
@@ -300,7 +336,16 @@ static bool
 cmat_desc_for(struct hash_table *desc_map, nir_def *deref_def,
               struct glsl_cmat_description *out)
 {
-   struct hash_entry *entry = _mesa_hash_table_search(desc_map, deref_def);
+   /* The map is keyed by the *deref instruction*, not by its result def: those
+    * are different pointers, and searching with the def missed every entry, so
+    * each intrinsic looked up this way was silently skipped and survived to
+    * ir3, which has no case for it.
+    */
+   nir_instr *instr = nir_def_instr(deref_def);
+   if (instr == NULL || instr->type != nir_instr_type_deref)
+      return false;
+
+   struct hash_entry *entry = _mesa_hash_table_search(desc_map, instr);
    if (entry == NULL)
       return false;
 
@@ -343,7 +388,7 @@ lower_cmat_transpose(nir_builder *b, nir_intrinsic_instr *intr,
    /* Every invocation writes its own elements but reads someone else's, so the
     * writes that came before have to be visible here, and ours visible after.
     */
-   nir_barrier(b, SCOPE_NONE, SCOPE_WORKGROUP, NIR_MEMORY_ACQ_REL,
+   nir_barrier(b, SCOPE_WORKGROUP, SCOPE_WORKGROUP, NIR_MEMORY_ACQ_REL,
                nir_var_mem_shared);
 
    const unsigned length = cmat_local_count(dst_desc, subgroup_size);
@@ -358,7 +403,7 @@ lower_cmat_transpose(nir_builder *b, nir_intrinsic_instr *intr,
       cmat_store_element(b, dst, k, cmat_load_element(b, src, src_k));
    }
 
-   nir_barrier(b, SCOPE_NONE, SCOPE_WORKGROUP, NIR_MEMORY_ACQ_REL,
+   nir_barrier(b, SCOPE_WORKGROUP, SCOPE_WORKGROUP, NIR_MEMORY_ACQ_REL,
                nir_var_mem_shared);
 
    nir_instr_remove(&intr->instr);
@@ -387,7 +432,7 @@ lower_cmat_muladd(nir_builder *b, nir_intrinsic_instr *intr,
    const bool is_float = acc_type == GLSL_TYPE_FLOAT;
    const unsigned K = a_desc.cols;
 
-   nir_barrier(b, SCOPE_NONE, SCOPE_WORKGROUP, NIR_MEMORY_ACQ_REL,
+   nir_barrier(b, SCOPE_WORKGROUP, SCOPE_WORKGROUP, NIR_MEMORY_ACQ_REL,
                nir_var_mem_shared);
 
    nir_def *lane = nir_load_subgroup_invocation(b);
@@ -419,7 +464,7 @@ lower_cmat_muladd(nir_builder *b, nir_intrinsic_instr *intr,
       cmat_store_element(b, dst, k, accum);
    }
 
-   nir_barrier(b, SCOPE_NONE, SCOPE_WORKGROUP, NIR_MEMORY_ACQ_REL,
+   nir_barrier(b, SCOPE_WORKGROUP, SCOPE_WORKGROUP, NIR_MEMORY_ACQ_REL,
                nir_var_mem_shared);
 
    nir_instr_remove(&intr->instr);
@@ -684,7 +729,7 @@ lower_cmat_reduce(nir_builder *b, nir_cmat_call_instr *call,
       "cmat_reduce_acc");
    nir_deref_instr *acc_deref = nir_build_deref_var(b, acc);
 
-   nir_barrier(b, SCOPE_NONE, SCOPE_WORKGROUP, NIR_MEMORY_ACQ_REL,
+   nir_barrier(b, SCOPE_WORKGROUP, SCOPE_WORKGROUP, NIR_MEMORY_ACQ_REL,
                nir_var_mem_shared);
 
    nir_def *lane = nir_load_subgroup_invocation(b);
@@ -716,7 +761,7 @@ lower_cmat_reduce(nir_builder *b, nir_cmat_call_instr *call,
       cmat_store_element(b, dst, k, nir_load_deref(b, acc_deref));
    }
 
-   nir_barrier(b, SCOPE_NONE, SCOPE_WORKGROUP, NIR_MEMORY_ACQ_REL,
+   nir_barrier(b, SCOPE_WORKGROUP, SCOPE_WORKGROUP, NIR_MEMORY_ACQ_REL,
                nir_var_mem_shared);
 
    nir_instr_remove(&call->instr);
@@ -745,7 +790,7 @@ lower_cmat_reduce_2x2(nir_builder *b, nir_cmat_call_instr *call,
       "cmat_reduce_2x2_acc");
    nir_deref_instr *acc_deref = nir_build_deref_var(b, acc);
 
-   nir_barrier(b, SCOPE_NONE, SCOPE_WORKGROUP, NIR_MEMORY_ACQ_REL,
+   nir_barrier(b, SCOPE_WORKGROUP, SCOPE_WORKGROUP, NIR_MEMORY_ACQ_REL,
                nir_var_mem_shared);
 
    nir_def *lane = nir_load_subgroup_invocation(b);
@@ -769,7 +814,7 @@ lower_cmat_reduce_2x2(nir_builder *b, nir_cmat_call_instr *call,
       cmat_store_element(b, dst, k, nir_load_deref(b, acc_deref));
    }
 
-   nir_barrier(b, SCOPE_NONE, SCOPE_WORKGROUP, NIR_MEMORY_ACQ_REL,
+   nir_barrier(b, SCOPE_WORKGROUP, SCOPE_WORKGROUP, NIR_MEMORY_ACQ_REL,
                nir_var_mem_shared);
 
    nir_instr_remove(&call->instr);
@@ -1007,12 +1052,16 @@ lower_cmat_intrinsics(nir_function_impl *impl, struct hash_table *desc_map,
             const bool is_store = intr->intrinsic == nir_intrinsic_cmat_store;
             const bool is_load = intr->intrinsic == nir_intrinsic_cmat_load;
 
-            /* cmat_load keeps the matrix in src[1] and the memory deref in
-             * src[0]; every other op here takes the deref whose type names the
-             * matrix first.
+            /* The matrix is at src[0] everywhere except cmat_store, where the
+             * memory deref takes that slot and the matrix is at src[1].  The
+             * lookup used to key on is_load, which is right for the ops that
+             * follow but backwards for both load and store: the memory deref is
+             * never cmat-typed, so the search missed, the `continue` below left
+             * the intrinsic in place, and ir3 aborted on it.  Same shape as the
+             * description-map defect this pass already had once.
              */
             struct hash_entry *entry = _mesa_hash_table_search(
-               desc_map, nir_src_as_deref(intr->src[is_load ? 1 : 0]));
+               desc_map, nir_src_as_deref(intr->src[is_store ? 1 : 0]));
             if (entry == NULL)
                continue;
 
@@ -1110,6 +1159,198 @@ lower_cmat_intrinsics(nir_function_impl *impl, struct hash_table *desc_map,
    }
 }
 
+/* A 64x64 float accumulator is 16 KiB of a 32 KiB budget, and the front end
+ * hands the pass one variable per cooperative matrix temporary: a single
+ * muladd through glslang arrives with ten of them (construct/insert/copy
+ * chains), which summed to 34 KiB even for a 64x16 result and silently read as
+ * zero because SP_CS_CNTL_1's SHARED_SIZE field is five bits -- every access
+ * beyond the programmed 32 KiB is rewritten to offset 0 by the hardware.
+ *
+ * So the temporaries have to share storage.  Their element layouts are
+ * identical (a plain float array of rows*cols), which makes sharing safe
+ * whenever two lifetimes do not overlap: alias the second variable onto the
+ * first and let the ordinary shared-memory allocator in tu_shader.cc place one
+ * array per surviving lifetime.
+ */
+struct cmat_lifetime {
+   nir_variable *var;
+   unsigned first;
+   unsigned last;
+};
+
+static nir_variable *
+deref_root_var(nir_deref_instr *deref)
+{
+   /* A deref chain need not end at a variable: a deref_cast can be rooted at a
+    * pointer that has no parent at all, and the walk has to stop rather than
+    * follow a null.  This runs before any IO lowering, which is when those
+    * parentless casts are most numerous.
+    */
+   for (unsigned depth = 0; deref->deref_type != nir_deref_type_var; depth++) {
+      if (depth > 64 || deref->parent.ssa == NULL)
+         return NULL;
+
+      nir_instr *parent = nir_def_instr(deref->parent.ssa);
+      if (parent == NULL || parent->type != nir_instr_type_deref)
+         return NULL;
+
+      deref = nir_instr_as_deref(parent);
+   }
+
+   return deref->var;
+}
+
+static void
+note_lifetime(struct cmat_lifetime *lifetimes, unsigned count, nir_def *def,
+              unsigned pos)
+{
+   if (def == NULL)
+      return;
+
+   nir_instr *producer = nir_def_instr(def);
+   if (producer == NULL || producer->type != nir_instr_type_deref)
+      return;
+
+   nir_variable *var = deref_root_var(nir_instr_as_deref(producer));
+   if (var == NULL)
+      return;
+
+   for (unsigned i = 0; i < count; i++) {
+      if (lifetimes[i].var != var)
+         continue;
+
+      lifetimes[i].first = MIN2(lifetimes[i].first, pos);
+      lifetimes[i].last = MAX2(lifetimes[i].last, pos);
+      return;
+   }
+}
+
+static void
+alias_derefs_of(nir_shader *shader, nir_variable *from, nir_variable *to)
+{
+   nir_foreach_function_impl(impl, shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_deref)
+               continue;
+
+            nir_deref_instr *deref = nir_instr_as_deref(instr);
+            if (deref->deref_type == nir_deref_type_var && deref->var == from)
+               deref->var = to;
+         }
+      }
+   }
+
+   /* The variable has to leave the list as well: the shared-memory allocator
+    * gives an offset to every variable it finds there, so an alias whose
+    * variable is still listed would still be given its own array.
+    */
+   exec_node_remove(&from->node);
+}
+
+static void
+cmat_share_shared_storage(nir_shader *shader, nir_variable **vars,
+                          unsigned count)
+{
+   if (count < 2)
+      return;
+
+   struct cmat_lifetime *lifetimes =
+      (struct cmat_lifetime *)calloc(count, sizeof(*lifetimes));
+   for (unsigned i = 0; i < count; i++) {
+      lifetimes[i].var = vars[i];
+      lifetimes[i].first = UINT_MAX;
+      lifetimes[i].last = 0;
+   }
+
+   /* Linear instruction order.  A variable that is only touched inside a loop
+    * keeps both ends of its range inside that loop, which is what matters: two
+    * variables whose ranges overlap are never merged, and a range that spans a
+    * loop encloses the ranges of everything the loop touches.
+    */
+   unsigned pos = 0;
+   nir_foreach_function_impl(impl, shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               const unsigned num_srcs = nir_intrinsic_infos[intr->intrinsic].num_srcs;
+               for (unsigned i = 0; i < num_srcs; i++)
+                  note_lifetime(lifetimes, count, intr->src[i].ssa, pos);
+            } else if (instr->type == nir_instr_type_deref) {
+               nir_deref_instr *deref = nir_instr_as_deref(instr);
+               if (deref->deref_type != nir_deref_type_var)
+                  note_lifetime(lifetimes, count, deref->parent.ssa, pos);
+            }
+            pos++;
+         }
+      }
+   }
+
+   /* Assign in order of first use, so a variable only ever takes storage whose
+    * previous occupant last ran before this one starts.  Naive insertion sort:
+    * count is a handful.
+    */
+   unsigned *order = (unsigned *)calloc(count, sizeof(*order));
+   for (unsigned i = 0; i < count; i++)
+      order[i] = i;
+
+   for (unsigned i = 1; i < count; i++) {
+      unsigned key = order[i];
+      unsigned j = i;
+      while (j > 0 && lifetimes[order[j - 1]].first > lifetimes[key].first) {
+         order[j] = order[j - 1];
+         j--;
+      }
+      order[j] = key;
+   }
+
+
+   unsigned *representative = (unsigned *)calloc(count, sizeof(*representative));
+   unsigned *busy_until = (unsigned *)calloc(count, sizeof(*busy_until));
+   unsigned live = 0;
+
+   for (unsigned o = 0; o < count; o++) {
+      const unsigned i = order[o];
+      unsigned slot = UINT_MAX;
+
+      for (unsigned r = 0; r < live; r++) {
+         /* `>` and not `>=`: a copy is the last read of one variable and the
+          * first write of the next in the same instruction, so their ranges
+          * touch exactly.  Sharing there is what makes the copy a self-copy,
+          * which is a no-op rather than a clobber -- every other instruction
+          * that both reads and writes does so element by element, reading
+          * first.
+          */
+         if (busy_until[r] > lifetimes[i].first)
+            continue;
+         if (representative[r] == UINT_MAX)
+            continue;
+         if (lifetimes[representative[r]].var->type != lifetimes[i].var->type)
+            continue;
+
+         slot = r;
+         break;
+      }
+
+      if (slot == UINT_MAX) {
+         slot = live++;
+         representative[slot] = i;
+         busy_until[slot] = lifetimes[i].last;
+         continue;
+      }
+
+      alias_derefs_of(shader, lifetimes[i].var, lifetimes[representative[slot]].var);
+      busy_until[slot] = lifetimes[i].last;
+      vars[i] = lifetimes[representative[slot]].var;
+   }
+
+   free(representative);
+   free(busy_until);
+   free(order);
+   free(lifetimes);
+}
+
 bool
 tu_nir_lower_cooperative_matrix(nir_shader *shader, unsigned subgroup_size)
 {
@@ -1119,6 +1360,7 @@ tu_nir_lower_cooperative_matrix(nir_shader *shader, unsigned subgroup_size)
       return false;
 
    bool progress = false;
+
 
    /* Every matrix becomes a shared array, so the pass needs each description
     * twice: once to retype, once to lower the intrinsics against.  Record it
@@ -1149,6 +1391,9 @@ tu_nir_lower_cooperative_matrix(nir_shader *shader, unsigned subgroup_size)
     * whose type is directly a cmat can change mode; a matrix nested in an array
     * or struct would need a larger rewrite and is asserted away.
     */
+   struct nir_variable **cmat_vars = NULL;
+   unsigned cmat_var_count = 0;
+
    nir_foreach_function_impl(impl, shader) {
       nir_foreach_function_temp_variable_safe (var, impl) {
          if (!type_contains_cmat(var->type))
@@ -1160,6 +1405,8 @@ tu_nir_lower_cooperative_matrix(nir_shader *shader, unsigned subgroup_size)
          var->data.mode = nir_var_mem_shared;
          exec_node_remove(&var->node);
          exec_list_push_tail(&shader->variables, &var->node);
+         cmat_vars = (struct nir_variable **)realloc(cmat_vars, sizeof(*cmat_vars) * (cmat_var_count + 1));
+         cmat_vars[cmat_var_count++] = var;
          progress = true;
       }
    }
@@ -1172,26 +1419,21 @@ tu_nir_lower_cooperative_matrix(nir_shader *shader, unsigned subgroup_size)
 
       var->type = translate_cmat_type(var->type, type_map);
       var->data.mode = nir_var_mem_shared;
+      cmat_vars = (struct nir_variable **)realloc(cmat_vars, sizeof(*cmat_vars) * (cmat_var_count + 1));
+      cmat_vars[cmat_var_count++] = var;
       progress = true;
    }
 
-   /* Deref types follow the variables. */
-   nir_foreach_function_impl(impl, shader) {
-      nir_foreach_block(block, impl) {
-         nir_foreach_instr(instr, block) {
-            if (instr->type != nir_instr_type_deref)
-               continue;
-
-            nir_deref_instr *deref = nir_instr_as_deref(instr);
-            const struct glsl_type *new_type =
-               translate_cmat_type(deref->type, type_map);
-            if (new_type != deref->type) {
-               deref->type = new_type;
-               progress = true;
-            }
-         }
-      }
-   }
+   /* Deref types and modes follow the variables.  The mode matters as much as
+    * the type: retyping a function_temp variable to shared leaves every deref
+    * that names it still marked function_temp, and NIR then lowers the store
+    * against that deref as a *scratch* store whose address operand is a shared
+    * deref.  ir3 rejects that combination outright (emit_intrinsic_store_scratch
+    * -> ir3_get_src_shared -> ir3_context_error), which is how the first real
+    * cooperative matrix shader failed after the double-remove was fixed.
+    */
+   progress |= nir_fixup_deref_types(shader);
+   progress |= nir_fixup_deref_modes(shader);
 
    nir_foreach_function_impl(impl, shader) {
       bool impl_progress = false;
@@ -1199,8 +1441,16 @@ tu_nir_lower_cooperative_matrix(nir_shader *shader, unsigned subgroup_size)
       progress |= nir_progress(impl_progress, impl, nir_metadata_none);
    }
 
+   /* Now that every access is a plain shared load or store, the temporaries can
+    * be given one array each only if their lifetimes allow it -- and they must
+    * be, or the shader does not fit in 32 KiB.
+    */
+   cmat_share_shared_storage(shader, cmat_vars, cmat_var_count);
+   free(cmat_vars);
+
    _mesa_hash_table_destroy(desc_map, NULL);
    _mesa_hash_table_destroy(type_map, NULL);
+
 
    return progress;
 }

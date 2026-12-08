@@ -232,6 +232,18 @@ port; see `LOG.md` for the recorded decision.
 - Gate: extension probe true; a matrix workload renders/computes correctly, or the title's path is
   unchanged. Do not advertise if no title exercises it — advertisement changes cost nothing but lies.
 
+**Gate met 2026-12-09**, for the shapes that fit. `gamenative/tests/cm-smoke/` runs a 64x16x8 float32
+`coopMatMulAdd` on the Odin 3 through both entry points — element-at-a-time and
+`coopMatLoad`/`coopMatStore` — and compares all 1024 elements against a CPU reference:
+`RESULT: COOPMAT-OK`, 0 wrong, worst error 0, on both. It took eight fixes in and around the lowering
+to get there; see the two 2026-12-09 entries in `LOG.md`.
+
+**N is now capped at 16 by the device, not by policy.** A matrix operand costs shared memory three
+times over, so 64x64 needs 57 344 B against a 32 768 B limit, and 64x32 needs 33 792 B. The property
+list is filtered to shapes that fit — four rows, all N=16 — because an over-budget shape does not
+fail an API call, it makes ir3 call `exit(1)`. `transpose`, `convert`, `*_op`, `bitcast` and
+`get_coordinate` remain unexercised, so advertising is still `TU_COOPMAT`-gated.
+
 ### P6 — mesh / task emulation (last, and gated on evidence)
 
 Do not start this because it is the largest. Start it when §9's O1 or O3 says the precache failure

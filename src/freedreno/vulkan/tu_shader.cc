@@ -3668,6 +3668,23 @@ tu_lower_nir(struct tu_device *dev,
       }
    }
 
+   /* Cooperative matrices become shared-memory arrays, and the pass reads and
+    * rewrites raw derefs, so it has to run before *both* explicit-IO
+    * lowerings: the shared one, because it creates shared variables of its own
+    * and nothing re-scans them afterwards, and the ubo/ssbo one, because a
+    * cooperative load or store names its memory operand as a pointer and that
+    * becomes an opaque address the moment it is lowered.  Reading a null deref
+    * there is a segfault, which is how the coopMatLoad path failed the first
+    * time it was executed.
+    */
+   if (nir->info.stage == MESA_SHADER_COMPUTE &&
+       nir->info.cs.has_cooperative_matrix) {
+      const unsigned subgroup_size =
+         dev->physical_device->info->threadsize_base *
+         (dev->physical_device->expose_double_threadsize ? 2 : 1);
+      NIR_PASS(_, nir, tu_nir_lower_cooperative_matrix, subgroup_size);
+   }
+
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_push_const,
             nir_address_format_32bit_offset);
 
@@ -3804,17 +3821,6 @@ tu_shader_create(struct tu_device *dev,
             &const_allocs);
 
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
-
-   /* Cooperative matrices become shared-memory arrays, so this has to run
-    * before ir3 finalizes the shader.
-    */
-   if (nir->info.stage == MESA_SHADER_COMPUTE &&
-       nir->info.cs.has_cooperative_matrix) {
-      const unsigned subgroup_size =
-         dev->physical_device->info->threadsize_base *
-         (dev->physical_device->expose_double_threadsize ? 2 : 1);
-      NIR_PASS(_, nir, tu_nir_lower_cooperative_matrix, subgroup_size);
-   }
 
    struct ir3_shader_nir_options nir_options;
    init_ir3_nir_options(&nir_options, key);

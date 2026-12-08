@@ -2366,6 +2366,24 @@ tu_GetPhysicalDeviceFragmentShadingRatesKHR(
    return vk_outarray_status(&out);
 }
 
+static unsigned
+cmat_component_bytes(VkComponentTypeKHR type)
+{
+   switch (type) {
+   case VK_COMPONENT_TYPE_FLOAT16_KHR:
+      return 2;
+   case VK_COMPONENT_TYPE_SINT8_KHR:
+   case VK_COMPONENT_TYPE_UINT8_KHR:
+      return 1;
+   case VK_COMPONENT_TYPE_FLOAT32_KHR:
+   case VK_COMPONENT_TYPE_SINT32_KHR:
+   case VK_COMPONENT_TYPE_UINT32_KHR:
+      return 4;
+   default:
+      return 4;
+   }
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 tu_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
    VkPhysicalDevice physicalDevice,
@@ -2400,8 +2418,36 @@ tu_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
         32, VK_FALSE },
    };
 
+   /* A matrix operand lives in shared memory, and the lowering needs three
+    * copies of it alive at once: the operand itself, the destination of the
+    * op that produced it, and the element-wise temporary the frontend inserts
+    * between them.  So a shape costs about
+    *
+    *    3 * (M*K + K*N + M*N) * element size
+    *
+    * bytes, which measured exactly 19 968 B for 64x16x8 float32 and 33 792 B
+    * for 64x32x8 -- the second is already past this device's 32 KiB.  A
+    * cooperative matrix that asks for more than the device has does not fail
+    * politely: ir3 finds that it cannot fit one workgroup's waves and calls
+    * exit(1) (ir3.c, "compute shader which has workgroup barrier cannot be
+    * used"), so a title that trusts this list would lose its process.  Only
+    * shapes that fit are advertised.
+    */
+   const unsigned shared_limit = physical_device->info->cs_shared_mem_size;
+
    for (unsigned r = 0; r < ARRAY_SIZE(rows); r++) {
+      const unsigned bytes_a = cmat_component_bytes(rows[r].a);
+      const unsigned bytes_b = cmat_component_bytes(rows[r].b);
+      const unsigned bytes_c = cmat_component_bytes(rows[r].c);
+
       for (unsigned n = 64; n >= 16; n /= 2) {
+         const unsigned bytes = 3u * (64u * rows[r].k * bytes_a +
+                                      rows[r].k * n * bytes_b +
+                                      64u * n * bytes_c);
+
+         if (bytes > shared_limit)
+            continue;
+
          vk_outarray_append_typed(VkCooperativeMatrixPropertiesKHR, &out, props) {
             *props = (VkCooperativeMatrixPropertiesKHR) {
                .sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR,
