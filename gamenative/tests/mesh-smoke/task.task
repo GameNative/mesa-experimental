@@ -1,0 +1,20 @@
+#version 460
+#extension GL_EXT_mesh_shader : require
+
+/* Task-stage companion to mesh.mesh: launches exactly one mesh workgroup.
+ *
+ * The point is the *refusal*, not the draw. P8 lowers the task stage with
+ * nir_lower_task_shader but deliberately does not port the vendor's AQE task
+ * dispatch, so EmitMeshTasksEXT survives lowering as
+ * nir_intrinsic_launch_mesh_workgroups and the pipeline must be rejected with
+ * VK_ERROR_FEATURE_NOT_PRESENT at creation rather than created and left to
+ * dispatch nothing. A pipeline that is created here is a bug: it would run a
+ * task shader whose workgroup launch goes nowhere.
+ */
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+void main()
+{
+    EmitMeshTasksEXT(1, 1, 1);
+}

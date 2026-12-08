@@ -32,9 +32,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <stdbool.h>
 
 #include "mesh_spv.h"
 #include "frag_spv.h"
+#include "task_spv.h"
+#include "task_noemit_spv.h"
 
 #define WIDTH  64
 #define HEIGHT 64
@@ -153,7 +156,24 @@ main(int argc, char **argv)
    const char *drv = argc > 1 ? argv[1] : "/data/local/tmp/turnip/libvulkan_freedreno.so";
    want_path = drv;
 
-   printf("mesh_smoke: %s\n", drv);
+   /* --task puts a task stage in front of the mesh stage. P8 lowers the task
+    * shader but does not implement the AQE task dispatch, so a task shader that
+    * still contains launch_mesh_workgroups must be refused at pipeline
+    * creation. See task.task. */
+   /* 0 = no task stage, 1 = task stage that launches mesh workgroups (must be
+    * refused), 2 = task stage that does not (must be created). */
+   int task_mode = 0;
+   for (int i = 2; i < argc; i++) {
+      if (strcmp(argv[i], "--task") == 0)
+         task_mode = 1;
+      else if (strcmp(argv[i], "--task-noemit") == 0)
+         task_mode = 2;
+   }
+   const bool want_task = task_mode != 0;
+
+   printf("mesh_smoke: %s%s\n", drv,
+          task_mode == 1 ? "  [task stage: launches mesh]"
+        : task_mode == 2 ? "  [task stage: no launch]" : "");
 
    printf("[A_open]\n");
    void *h = dlopen(drv, RTLD_NOW | RTLD_LOCAL);
@@ -450,7 +470,17 @@ main(int argc, char **argv)
    r = D(vkCreatePipelineLayout)(dev, &pl_ci, NULL, &layout);
    CHECK(r == VK_SUCCESS, "vkCreatePipelineLayout (-> %d)", r);
 
-   VkPipelineShaderStageCreateInfo stages[2] = {
+   VkShaderModule task_mod = VK_NULL_HANDLE;
+   if (want_task) {
+      sm_ci.codeSize = task_mode == 1 ? task_spv_len : task_noemit_spv_len;
+      sm_ci.pCode = (const uint32_t *) (task_mode == 1 ? task_spv
+                                                      : task_noemit_spv);
+      r = D(vkCreateShaderModule)(dev, &sm_ci, NULL, &task_mod);
+      CHECK(r == VK_SUCCESS, "task shader module (%u B SPIR-V) (-> %d)",
+            task_mode == 1 ? task_spv_len : task_noemit_spv_len, r);
+   }
+
+   VkPipelineShaderStageCreateInfo stages[3] = {
       {
          .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
          .stage = VK_SHADER_STAGE_MESH_BIT_EXT,
@@ -464,6 +494,16 @@ main(int argc, char **argv)
          .pName = "main",
       },
    };
+   if (want_task) {
+      /* Keep the task stage first, as a real producer would be staged. */
+      stages[2].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+      stages[2].stage = VK_SHADER_STAGE_TASK_BIT_EXT;
+      stages[2].module = task_mod;
+      stages[2].pName = "main";
+      VkPipelineShaderStageCreateInfo tmp = stages[0];
+      stages[0] = stages[2];
+      stages[2] = tmp;
+   }
    VkPipelineVertexInputStateCreateInfo vi = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
    };
@@ -510,7 +550,7 @@ main(int argc, char **argv)
    VkGraphicsPipelineCreateInfo gp_ci = {
       .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
       .pNext = &rend_ci,
-      .stageCount = 2,
+      .stageCount = want_task ? 3 : 2,
       .pStages = stages,
       .pVertexInputState = &vi,
       .pInputAssemblyState = &ia,
@@ -526,8 +566,27 @@ main(int argc, char **argv)
                                     &pipeline);
    CHECK(r == VK_SUCCESS, "mesh pipeline created (-> %d)", r);
    if (r != VK_SUCCESS) {
-      printf("\nRESULT: PIPELINE-FAILED %d  <- mesh path broken at creation\n", r);
+      if (task_mode == 1 && r == VK_ERROR_FEATURE_NOT_PRESENT) {
+         /* This is P8's designed behaviour, not a failure: the task stage still
+          * contains launch_mesh_workgroups after lowering, and we do not port
+          * the vendor's AQE task dispatch. Refusing at creation is better than
+          * a program that runs and launches nothing. */
+         printf("\nRESULT: TASK-REFUSED %d  <- task stage carries "
+                "launch_mesh_workgroups, refused at creation (expected)\n", r);
+         return 0;
+      }
+      printf("\nRESULT: PIPELINE-FAILED %d  <- %s\n", r,
+             want_task ? "task+mesh path broken at creation"
+                       : "mesh path broken at creation");
       return 1;
+   }
+   if (task_mode == 2) {
+      /* Expected: a task stage with no launch lowers and compiles, and nothing
+       * launches the mesh workgroups, so there is no geometry to rasterise.
+       * Stop here rather than reporting NO-OUTPUT, which would read as a bug. */
+      printf("\nRESULT: TASK-ACCEPTED  <- task stage lowered and compiled; "
+             "no launch, so no geometry\n");
+      return 0;
    }
 
    /* ----------------------------------------------------------- readback buf */

@@ -905,6 +905,21 @@ tu_get_features(struct tu_physical_device *pdevice,
     */
    features->meshShader = getenv("TU_MESH") != NULL;
 
+   /* VK_EXT_mesh_shader task (amplification) stage. Advertised only under
+    * TU_TASK, and only together with the mesh half, because the two answer the
+    * same question: vkd3d-proton returns D3D12_MESH_SHADER_TIER_1 only when
+    * both are true (libs/vkd3d/device.c:9147), and D3D12_FEATURE_LEVEL_12_2 is
+    * gated on that tier (:9676). Mesh alone caps a title at 12.1.
+    *
+    * What this claims and what it does not: payload I/O and the task stage's
+    * compute lowering work, but the AQE task dispatch does not, so a task
+    * shader that launches mesh workgroups fails pipeline creation with
+    * VK_ERROR_FEATURE_NOT_PRESENT rather than running. That is a deliberate
+    * trade for the capability advertisement; TU_TASK exists so it is never on
+    * by default.
+    */
+   features->taskShader = getenv("TU_TASK") != NULL && features->meshShader;
+
    /* VK_EXT_shader_atomic_float */
    features->shaderBufferFloat32Atomics = true;
    features->shaderBufferFloat32AtomicAdd = false;
@@ -3069,29 +3084,16 @@ tu_copy_memory_indirect_finish(struct tu_device *device)
  * table, and Android's vm.max_map_count is 65 530 per process. PBZ's shader
  * precache used to die in vkCreateComputePipelines at ~63.5k mappings with the
  * vendor's 128 KiB / 256 KiB chunks - 517 new 128 KiB BOs a minute, measured
- * from /proc/<pid>/maps - so the allocators now double their chunk size as they
- * fill, up to TU_SUBALLOC_MAX_KB. Small workloads still start at the vendor's
+ * from /proc/<pid>/maps - so the allocators double their chunk size as they
+ * fill, up to TU_SUBALLOC_MAX_SIZE. Small workloads still start at the vendor's
  * size and never grow; a large pipeline cache reaches the cap and stops paying
- * a VMA per 128 KiB.
+ * a VMA per 128 KiB of shader.
  *
- * TU_SUBALLOC_KB pins both the start and the cap, which is how the A/B that
- * proved this was run.
+ * The cap is 4 MiB: at that size PBZ's whole precache costs ~60 chunk VMAs
+ * instead of ~8000, and the waste in a half-filled last chunk is still small
+ * against the mapping budget.
  */
-#define TU_SUBALLOC_MAX_KB 4096
-
-static uint32_t
-tu_suballoc_chunk(uint32_t default_kb)
-{
-   const char *kb = getenv("TU_SUBALLOC_KB");
-   return (kb ? strtoul(kb, NULL, 0) : default_kb) * 1024;
-}
-
-static uint32_t
-tu_suballoc_max(void)
-{
-   const char *kb = getenv("TU_SUBALLOC_KB");
-   return (kb ? strtoul(kb, NULL, 0) : TU_SUBALLOC_MAX_KB) * 1024;
-}
+#define TU_SUBALLOC_MAX_SIZE (4 * 1024 * 1024)
 
 VKAPI_ATTR VkResult VKAPI_CALL
 tu_CreateDevice(VkPhysicalDevice physicalDevice,
@@ -3337,19 +3339,19 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
       global_size += TU_BORDER_COLOR_COUNT * sizeof(struct bcolor_entry);
 
    tu_bo_suballocator_init(
-      &device->pipeline_suballoc, device, tu_suballoc_chunk(256),
+      &device->pipeline_suballoc, device, 256 * 1024,
       static_cast<enum tu_bo_alloc_flags>(TU_BO_ALLOC_GPU_READ_ONLY |
                                           TU_BO_ALLOC_ALLOW_DUMP |
                                           TU_BO_ALLOC_INTERNAL_RESOURCE),
       "pipeline_suballoc");
-   device->pipeline_suballoc.max_size = tu_suballoc_max();
+   device->pipeline_suballoc.max_size = TU_SUBALLOC_MAX_SIZE;
    tu_bo_suballocator_init(
-      &device->shader_suballoc, device, tu_suballoc_chunk(128),
+      &device->shader_suballoc, device, 128 * 1024,
       static_cast<enum tu_bo_alloc_flags>(TU_BO_ALLOC_GPU_READ_ONLY |
                                           TU_BO_ALLOC_ALLOW_DUMP |
                                           TU_BO_ALLOC_INTERNAL_RESOURCE),
       "shader_suballoc");
-   device->shader_suballoc.max_size = tu_suballoc_max();
+   device->shader_suballoc.max_size = TU_SUBALLOC_MAX_SIZE;
    if (is_kgsl(physical_device->instance)) {
       tu_bo_suballocator_init(&device->kgsl_profiling_suballoc, device,
                               128 * 1024, TU_BO_ALLOC_INTERNAL_RESOURCE,

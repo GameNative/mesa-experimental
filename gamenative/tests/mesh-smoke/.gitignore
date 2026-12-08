@@ -1,5 +1,9 @@
 mesh.spv
 frag.spv
+task.spv
+task_noemit.spv
 mesh_spv.h
 frag_spv.h
+task_spv.h
+task_noemit_spv.h
 mesh_smoke

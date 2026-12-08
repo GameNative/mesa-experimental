@@ -24,6 +24,7 @@
 #include "tu_device.h"
 #include "tu_lrz.h"
 #include "tu_nir_lower_mesh.h"
+#include "tu_nir_lower_task.h"
 #include "tu_pipeline.h"
 #include "tu_rmv.h"
 #include "tu_sampler.h"
@@ -3558,6 +3559,14 @@ tu_lower_nir(struct tu_device *dev,
    if (getenv("TU_MESH") != NULL && nir->info.stage == MESA_SHADER_MESH)
       NIR_PASS(_, nir, tu_nir_prepare_mesh);
 
+   /* 0x9ab340 tu_nir_prepare_task, the task stage's counterpart, at the same
+    * point in the pipeline (before tu_lower_nir). TU_TASK is the task half of
+    * the mesh opt-in: it is what makes vkd3d report D3D12_MESH_SHADER_TIER_1
+    * and therefore D3D12 feature level 12.2, which needs meshShader and
+    * taskShader together (vkd3d device.c:9147). */
+   if (getenv("TU_TASK") != NULL && nir->info.stage == MESA_SHADER_TASK)
+      NIR_PASS(_, nir, tu_nir_prepare_task);
+
    NIR_PASS(_, nir, nir_opt_access, &access_options);
 
    bool has_hw_multiview =
@@ -4086,21 +4095,16 @@ tu_compile_shaders(struct tu_device *device,
       stage_feedbacks[stage].duration += os_time_get_nano() - stage_start;
    }
 
-   /* The task stage is still refused: tu_nir_prepare_task() and the
-    * lower_task_intrinsic() half of the AQE decode are not ported, so a task
-    * shader cannot be lowered into anything ir3 would compile. The mesh stage
-    * is no longer refused here - tu_pipeline_builder_compile_shaders() has
-    * already accepted it under TU_MESH - but it is only accepted as far as
-    * the code below can carry it: the lowered stage is handed to ir3 as a
-    * compute variant (see the rewrite in the tu_shader_create loop), which is
-    * what the vendor does as well (no ir3_*mesh* symbol exists in the
-    * vendor .so; P6-MESH-DECODE.md D3).
+   /* The mesh and task stages are accepted only as far as the code below can
+    * carry them: each lowered stage is handed to ir3 as a compute variant (see
+    * the rewrite in the tu_shader_create loop), which is what the vendor does
+    * as well (no ir3_*mesh* symbol exists in the vendor .so; P6-MESH-DECODE.md
+    * D3). Both stages were refused unconditionally here while the port was in
+    * progress; that refusal hid the task path completely - a task pipeline was
+    * rejected before tu_nir_lower_task() ever ran - so it is gone. What is
+    * still refused is a task shader that has to launch mesh workgroups, and
+    * that decision is made after lowering, further down.
     */
-   if (nir[MESA_SHADER_TASK]) {
-      result = VK_ERROR_FEATURE_NOT_PRESENT;
-      goto fail;
-   }
-
    tu_link_shaders(device, nir, MESA_SHADER_MESH_STAGES);
 
    /* VK_EXT_mesh_shader: the AQE layout and tu_nir_lower_mesh(), after
@@ -4130,6 +4134,29 @@ tu_compile_shaders(struct tu_device *device,
       NIR_PASS(_, nir[MESA_SHADER_MESH], tu_nir_lower_mesh,
                &mesh_info->mesh_layout);
       mesh_info->has_mesh_layout = true;
+   }
+
+   /* The task stage's equivalent, run before the compile loop because
+    * tu_nir_lower_task() decides whether this program is one we can run at all.
+    *
+    * A task shader exists to launch mesh workgroups, so a shader that still
+    * contains nir_intrinsic_emit_mesh_tasks after lowering is the normal case,
+    * not an exception -- and it is the case this driver cannot dispatch: the
+    * vendor's lower_task_intrinsic (0x9ab7a0) builds the task-side AQE packet
+    * and is not ported. Refusing the pipeline turns that into one clean
+    * VK_ERROR_FEATURE_NOT_PRESENT at creation instead of a program that runs
+    * and does nothing, or reads a workgroup table nobody wrote.
+    */
+   if (nir[MESA_SHADER_TASK] != NULL) {
+      if (getenv("TU_TASK") == NULL) {
+         result = VK_ERROR_FEATURE_NOT_PRESENT;
+         goto fail;
+      }
+
+      if (tu_nir_lower_task(nir[MESA_SHADER_TASK])) {
+         result = VK_ERROR_FEATURE_NOT_PRESENT;
+         goto fail;
+      }
    }
 
    if (nir_out) {
@@ -4216,6 +4243,17 @@ tu_compile_shaders(struct tu_device *device,
        * info.mesh after this point would be reading the compute view.
        */
       if (stage == MESA_SHADER_MESH && shader_infos[stage].has_mesh_layout)
+         nir[stage]->info.stage = MESA_SHADER_COMPUTE;
+
+      /* A task shader has no AQE metadata tables to fill, so unlike the mesh
+       * stage there is no layout gate: if it reached here, the payload has
+       * been lowered to shared memory and what remains is a compute program.
+       * tu_nir_lower_task() reports whether it still launches mesh workgroups,
+       * which is the part this driver cannot dispatch; the builder refuses
+       * that pipeline before it gets here, so reaching this with one would be a
+       * caller bug rather than a shader one.
+       */
+      if (stage == MESA_SHADER_TASK)
          nir[stage]->info.stage = MESA_SHADER_COMPUTE;
 
       unsigned char shader_blake3[BLAKE3_KEY_LEN + 1];

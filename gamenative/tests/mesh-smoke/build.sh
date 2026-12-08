@@ -22,6 +22,8 @@ cd "$HERE"
 
 glslangValidator -V --target-env vulkan1.3 -o mesh.spv mesh.mesh
 glslangValidator -V --target-env vulkan1.3 -o frag.spv frag.frag
+glslangValidator -V --target-env vulkan1.3 -o task.spv task.task
+glslangValidator -V --target-env vulkan1.3 -o task_noemit.spv task_noemit.task
 
 python3 - <<'PY'
 import pathlib
@@ -43,6 +45,8 @@ def emit(spv, sym, header):
 
 emit("mesh.spv", "mesh_spv", "mesh_spv.h")
 emit("frag.spv", "frag_spv", "frag_spv.h")
+emit("task.spv", "task_spv", "task_spv.h")
+emit("task_noemit.spv", "task_noemit_spv", "task_noemit_spv.h")
 PY
 
 "$BIN/aarch64-linux-android${API}-clang" -O2 -Wall -Wextra -Wno-unused-parameter \

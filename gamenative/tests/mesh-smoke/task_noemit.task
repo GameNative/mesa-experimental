@@ -1,0 +1,23 @@
+#version 460
+#extension GL_EXT_mesh_shader : require
+
+/* Task stage that does NOT launch mesh workgroups.
+ *
+ * The companion to task.task, and the more interesting half of P8. It proves
+ * that a task stage actually reaches tu_nir_lower_task() -> tu_shader_create()
+ * -> ir3 and compiles as a compute program, instead of the whole stage being
+ * refused. Only the launch is missing, so a pipeline with this stage must be
+ * created successfully (and then emit no geometry, because nothing launches
+ * the mesh workgroups).
+ *
+ * The body is deliberately empty: any use of the payload or of
+ * EmitMeshTasksEXT would either pull in the unported dispatch or need the mesh
+ * shader to declare the same payload block. What is under test is the compile
+ * path, not the arithmetic.
+ */
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+void main()
+{
+}

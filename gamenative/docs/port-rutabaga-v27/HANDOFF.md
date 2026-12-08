@@ -342,6 +342,29 @@ Two decodes are outstanding, in this order:
 Both are reverse-engineering tasks on `Turnip-Rutabaga-v3`, not driver changes,
 and neither can be shortcut by another smoke run.
 
+## PBZ: the precache death now has a frame
+
+Recorded because it changes what the next session should do. On the rebased build
+(`36c6fee3dc2`, installed unstripped) PBZ reached **77 %** of the shader precache and died here:
+
+```
+04c8:err:vulkan:vkCreateComputePipelines Exception 0xc0000005 in Unix call.
+F/libc: FORTIFY: pthread_mutex_lock called on a destroyed mutex
+```
+
+No tombstone (wine's SEH handler caught the SIGSEGV), no `DEVICE_LOST`, `gpufaults` unchanged, no
+`scudo` line. Full record in `LOG.md`.
+
+Three consequences:
+
+- **`Adreno-Tools-Drivers/docs/70`'s open item S7 is answered for this build** — the faulting call is
+  `vkCreateComputePipelines`, and it is an access violation rather than a failed `mmap`.
+- **77 % is not evidence of progress.** The same docs record earlier builds dying at "7X % of the
+  precache". Same band; the difference is the failure mode, not the position.
+- **Cause vs symptom is open.** A BO/map exhaustion inside pipeline creation would make `tu_bo_init`
+  fail and a NULL dereference would look exactly like this. The next run should carry
+  `simpleperf record -g` rather than another map sampler, because the answer is a frame, not a count.
+
 ## CPU and power differential vs the reference driver
 
 Users report that GameHub's rutabaga driver runs games at lower power. There is **no measurement**

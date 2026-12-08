@@ -1812,12 +1812,14 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
       if (stage == MESA_SHADER_MESH && getenv("TU_MESH") == NULL)
          return VK_ERROR_FEATURE_NOT_PRESENT;
 
-      /* The task stage stays refused: tu_nir_prepare_task() and
-       * lower_task_intrinsic() are not ported, so a task shader has nothing
-       * to lower into and ir3 has no task stage. Refuse here, before
-       * tu_compile_shaders() has to bail out of a half-filled pipeline.
+      /* The task stage is accepted only under TU_TASK, and only alongside a
+       * mesh stage: it exists to launch mesh workgroups, so a task shader
+       * without one describes something the API does not allow. Whether the
+       * program can actually be dispatched is decided later, in
+       * tu_compile_shaders(), because that is where the lowered NIR shows
+       * whether it still contains EmitMeshTasks.
        */
-      if (stage == MESA_SHADER_TASK)
+      if (stage == MESA_SHADER_TASK && getenv("TU_TASK") == NULL)
          return VK_ERROR_FEATURE_NOT_PRESENT;
 
       stage_infos[stage] = &builder->create_info->pStages[i];

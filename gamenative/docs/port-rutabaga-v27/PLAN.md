@@ -82,6 +82,7 @@ emitted out-of-line in their build (`nir_lower_memcpy`, `nir_format_unpack_11f11
 | P5 | cooperative matrix | 4 | ~25.8 KB | 500–800 LoC | 5 |
 | P6 | mesh / task shader emulation | 25–30 | ~31.6 KB | 2 000+ LoC | 6 (gated) |
 | P7 | suballocator: 256 KiB pipeline + separate 128 KiB shader | — | ~30 lines | config + 4 call sites | 7 |
+| P8 | task shaders, to unlock D3D12 feature level 12_2 | ~10 | ~9.0 KB | 400–600 LoC | 8 (after P6) |
 
 ¹ The `Adreno-Tools-Drivers/docs/60` figure of 8 912 B omits `build_copy_memory_to_image_indirect_fs_shader` (10 960 B by
 direct symbol size), which is the single largest vendor function. Use ~14 KB.
@@ -292,11 +293,78 @@ shader allocations and pipeline allocations have different lifetimes and current
 from a profile (`simpleperf`, `ioctl` vs turnip frames), not from the overlay — see
 `HANDOFF.md` "Why the vendor has this feature at all" and the power note below.
 
-**Deliberately not in scope:** the 1 MB pipeline chunk (a memory-ceiling measure, separate decision);
-the free list (ours, not the vendor's); `3c1e6d20ee6` "don't re-map a suballocator BO" (rests on a
-false premise — `tu_bo_map()` already early-returns when `bo->map` is set at `tu_knl.cc:144`, and the
-suballocator always passes `placed_addr == NULL`).
+**Deliberately not in scope:** the free list (ours, not the vendor's); `3c1e6d20ee6` "don't re-map a
+suballocator BO" (rests on a false premise — `tu_bo_map()` already early-returns when `bo->map` is
+set at `tu_knl.cc:144`, and the suballocator always passes `placed_addr == NULL`).
 
+**Superseded on 2026-12-08: the chunk size grows.** The vendor's 256/128 KiB split was ported as
+specified and it did *not* fix PBZ — four runs still died at 63.3–63.7k mappings. Reading
+`/proc/<pid>/maps` showed why: every chunk is one BO and one VMA, and 128 KiB buys about three
+shaders, so the precache minted 517 new mappings a minute. `tu_suballoc.cc` now doubles a
+suballocator's chunk on each fill up to a 4 MiB cap (`TU_SUBALLOC_MAX_SIZE`). With that, PBZ's
+precache completes and reaches its main menu. The vendor's layout is still the *start* size, which
+is why this is a change to P7 rather than a reversal of it — see `LOG.md` for the A/B.
+
+### P8 — task shaders, and the D3D12 feature level they unlock
+
+**Why this exists.** `D3D12_FEATURE_LEVEL_12_2` is gated on `MeshShaderTier >= TIER_1`, and
+vkd3d-proton computes that tier as `meshShader && taskShader` (`libs/vkd3d/device.c:9147`), with the
+feature level assignment at `:9676`. Advertising `meshShader` alone therefore caps us at **12.1**, one
+rung below the reference driver, and a UE5 title that branches on feature level sees a different
+device. So 12.2 is not reachable without a task shader, no matter how complete the mesh half is.
+
+**Ordering constraint: this is after P6 works.** Advertising `taskShader` makes vkd3d report tier 1 and
+12.2, and titles then create mesh+task pipelines. Today the mesh dispatch still faults the CP
+(`HANDOFF.md` §"The packet executes; what is missing is outside it"), so turning the advertisement on
+first would convert "the game takes its non-mesh path" into "the game takes a broken path". P8 lands
+only when P6 draws.
+
+**What upstream already gives us.** `src/compiler/nir/nir_lower_task_shader.c` is present in this tree
+(17 274 B) and is the same pass the vendor ships (`nir_lower_task_shader`, 0xbb14b8, 2 080 B). It is
+not wired for turnip. That removes the largest single piece of the work — we supply the callbacks and
+the AQE addressing, not the lowering algorithm.
+
+**Symbol inventory, from the vendor `.so`** (sizes are `llvm-nm -S`):
+
+| symbol | size | note |
+|---|---|---|
+| `nir_lower_task_shader` | 2 080 B | already upstream; needs wiring + callbacks |
+| `lower_task_intrin` | 1 516 B | the `nir_lower_task_shader` callback |
+| `lower_task_intrinsic` | 4 748 B | turnip's intrinsic lowering for the task AQE |
+| `lower_task_prepare_intrinsic` | 564 B | the prepare pass' intrinsics |
+| `lower_nv_task_output` | 584 B | `NV_mesh_shader` task output form |
+| `task_workgroup_id` | 552 B | AQE-side `gl_WorkGroupID` for a task workgroup |
+| `task_num_workgroups` | 500 B | AQE-side `gl_NumWorkGroups` |
+| `task_aqe_pointer` | 200 B | task-side counterpart of `mesh_aqe_pointer` |
+| `tu_nir_prepare_task` | 100 B | like `tu_nir_prepare_mesh`: compute system values |
+| `tu_nir_lower_task` | 76 B | entry point, mirrors `tu_nir_lower_mesh` |
+| `task_payload_type_info` | 72 B | payload type/stride description |
+| `copy_shared_to_payload` | — | task→mesh payload handoff (P6 §2.1 list) |
+
+**Steps.**
+
+1. Widen the stage tables past `MESA_SHADER_MESH_STAGES` to include `MESA_SHADER_TASK`, and accept a
+   task stage in `tu_pipeline.cc` (currently `VK_ERROR_FEATURE_NOT_PRESENT` at `:1820`), including the
+   mesh+task pair whose only legal partner is a mesh stage.
+2. Compile the task stage as a compute variant, exactly as the mesh stage is: `nir_lower_io` →
+   `nir_lower_task_shader` with turnip callbacks → `tu_nir_lower_task` → `tu_shader_create`. The
+   ordering to mirror is the vendor's mesh one (`0xa08d30` → `0xa0bca0` → `0xa0c25c` → `0xa0cc90`).
+3. Port the AQE side: `task_aqe_pointer`, `task_workgroup_id`, `task_num_workgroups`, and the
+   `copy_shared_to_payload` handoff, so the task dispatch can write the payload the mesh dispatch
+   reads.
+4. Advertise `features->taskShader` — truthfully, i.e. only when both halves work — which is what makes
+   `device.c:9147` return `TIER_1` and `:9676` promote the feature level to 12.2.
+5. Gate it like `TU_MESH`: `TU_TASK` in the environment until a task-using title has been run.
+
+**Gate.** G0 (zero warnings, host mesh table test `RESULT: OK`); the mesh smoke test extended with a
+task+mesh pair that produces the same green pixel; vkd3d must then report
+`Max feature level: 0xc200` and `Mesh shading tier 1` in its TRACE; `gpufaults` unchanged on a
+non-mesh title. A title that only checks the feature level is *not* a gate — `VKD3D_FEATURE_LEVEL=12_2`
+fakes that on its own (`device.c:10008`), so a pass there proves nothing about this work.
+
+**Explicitly out of scope:** `multiviewMeshShader` and `primitiveFragmentShadingRateMeshShader` (both
+stay false, as in the vendor's `tu_disable_mesh_shader` default path), and any change to the
+`D3D12_OPTIONS7` tier gate itself — it is vkd3d's rule, not ours.
 
 ## 5. Deliberately not ported
 
@@ -319,6 +387,7 @@ ir3: lower barycentric inputs at an offset
 tu: lower cooperative matrix through NIR
 tu: mesh and task shader emulation through NIR lowering
 tu: split shader allocations onto their own suballocator, 256K pipeline chunks
+tu: task shaders through nir_lower_task_shader, and advertise mesh tier 1
 ```
 
 Each commit must build alone, and each must name its own gate result in the message body (what was
