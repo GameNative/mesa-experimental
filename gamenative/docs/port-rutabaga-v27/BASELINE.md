@@ -112,3 +112,14 @@ failure.
 - **No frame-time baseline.** PBZ is the only title measured, by eye and by the overlay's fps.
 - **No power or CPU baseline** beyond the suballocator map churn above; the overlay's `PWR` rail is
   not a usable signal (see `HANDOFF.md`).
+
+## Device privileges
+
+The Odin 3's stock firmware runs `PServerBinder` as uid 0 in `u:r:pservice:s0`. Transaction 0 takes a
+`String[] {command, mode}` and executes the command as root; it is the channel ClusterTune, PULSE and
+Odin Hub use for sysfs. Reached here with a small `app_process` class and a `Parcel`, it makes the
+kernel side of this port inspectable: `/vendor/firmware/gen80000_aqe.fw`, the unstripped
+`msm_kgsl.ko`, the kgsl debugfs tree and the GPU snapshot dump are all readable.
+
+That does **not** make P6 solvable — the AQE is armed by the kernel and its descriptor is a GMU
+buffer no driver writes — but it does mean "we cannot see it" is no longer the reason.

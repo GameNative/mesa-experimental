@@ -198,6 +198,19 @@ planned; the commit follows it.
 - Gate: a test title path that queries the extension behaves; no new faults; symbol gate (§7) shows
   the 8 tu_ symbols at order-of-magnitude matching sizes.
 
+**Measured 2026-12-09, and the gate's premise was wrong.** `gamenative/tests/copyind-smoke/` issues
+indirect copies into a poisoned destination and compares every byte: `COPYINDIRECT-OK` at counts 1,
+4 and 8 and at strides 24, 32 and 64. The implementation is correct for the buffer-to-buffer form;
+the memory-to-image form is still unimplemented and unadvertised (`indirectMemoryToImageCopy =
+false`).
+
+But no application can reach either on this platform. The runtime filters device extensions through
+`vk_android_allowed_device_extensions`, whose entry reads `ANDROID_API_LEVEL >= 37`; this build is
+API 36, so the extension is dropped from enumeration and `vkCreateDevice` rejects the name. The
+numbers above came from a build that bypassed the allow-list, since removed. So P2 is implemented,
+verified and unreachable — not advertised, and not a parity gap, because the vendor does not
+advertise it either.
+
 ### P3 — gralloc: verify, then delete rather than port — *resolved: keep upstream, no work*
 
 `rutabaga-27.0.0` is stock mesa, so the upstream IMapper backend (`u_gralloc_imapper5_api.cpp`)

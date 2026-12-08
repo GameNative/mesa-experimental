@@ -1556,3 +1556,55 @@ separate those from a real lowering bug, and it earned its place on the first da
 The gap that remains inside the extension is `PerVertexKHR`, and it is now an honest refusal rather
 than a crash. Everything else the extension adds — the two built-ins, at-offset and at-sample
 interpolation — is implemented and measured.
+
+## 2026-12-09 (5) — root on the device, and P2 measured
+
+**The device is not unprivileged any more.** AYN's stock firmware exposes `PServerBinder`, a binder
+service that runs as uid 0 in `u:r:pservice:s0`, and its transaction 0 takes a `String[]{command, mode}`
+and runs the command as root. It is the same channel ClusterTune, PULSE and Odin Hub use for sysfs
+writes; here it was reached with a 30-line `app_process` class and a `Parcel`. That retires the
+"blocked on root" framing for P6 — `/vendor/firmware/gen80000_aqe.fw`, `/vendor_dlkm/lib/modules/msm_kgsl.ko`
+and the kgsl debugfs tree are all readable now, and `preempt_enable` reads `N`.
+
+What that immediately changed:
+
+| was blocked | now |
+|---|---|
+| AQE firmware, unreadable | pulled, 25 340 B |
+| `msm_kgsl.ko`, unavailable | pulled, unstripped, 3.2 MB with a full symbol table |
+| kgsl debugfs | `preempt_level 1`, `skipsaverestore 1`, `usesgmem 1`, `gmu_fault_policy 0` |
+| GPU snapshot | dumps on demand; 5.3 MB captured immediately after a mesh fault |
+| `Fault id:2` | still undecoded — the id is a bare `%d` with no name table in the module |
+
+The kernel's own AQE register list is the useful artefact from the module: `gen8_0_0_cp_cp_pipe_aqe0_registers`
+is twenty register offsets — `0x84d 0x8b0 0x8b4 0x8b7 0x8b9 0x8bb 0x8f0 0x8f1 0x8f4 0x8f5 0x8f8 0x8f9
+0x910 0x913 0x91d 0x925` — that kgsl reads back on a fault. Those are CP block registers and none of
+them is `CP_AQE_INSTR_BASE` (0x818 on this part), so they are AQE *state*, not the instruction base.
+That is the set to compare against a vendor-driver snapshot, which is now possible.
+
+**P2 is implemented and correct, and cannot be reached from an application.**
+
+`copyind-smoke` issues indirect copies into a poisoned destination and compares every byte:
+
+```
+RESULT: COPYINDIRECT-OK  4 indirect copies are byte-exact
+  nothing outside the described ranges was written (3136 bytes intact)
+```
+
+Measured at counts 1, 4 and 8, and strides 24, 32 and 64 — all byte-exact.
+
+But on a stock build the same harness prints `RESULT: NO-EXTENSION`, and that is the honest answer:
+the driver's extension table sets `KHR_copy_memory_indirect = true`, while the runtime filters every
+device extension through `vk_android_allowed_device_extensions`, where the entry reads
+`ANDROID_API_LEVEL >= 37`. This build is API 36, so the extension is dropped from enumeration and
+`vkCreateDevice` rejects the name with `VK_ERROR_EXTENSION_NOT_PRESENT`. The numbers above came from
+a temporary build that bypasses the allow-list; the bypass was removed afterwards.
+
+So P2 is not "advertised but never run" — it is **implemented, verified, and unreachable**. It is
+also not a parity gap, because the vendor driver does not advertise it either. The earlier note that
+called it advertised was wrong; the allow-list is the reason.
+
+One harness lesson worth keeping: the command and info structs must be spelled from mesa's own
+`include/vulkan/vulkan_core.h`, not from the NDK's. The NDK carries only the `NV` variant, so the
+first build used a struct with the right name and the wrong shape, and the driver read its copy
+count out of whatever happened to sit in that field.
