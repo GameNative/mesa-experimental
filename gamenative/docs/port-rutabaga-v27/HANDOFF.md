@@ -365,6 +365,36 @@ Three consequences:
   fail and a NULL dereference would look exactly like this. The next run should carry
   `simpleperf record -g` rather than another map sampler, because the answer is a frame, not a count.
 
+### Superseded 2026-12-08: the map ceiling is not the cause, and 12.2 does not move the wall
+
+PBZ was re-run on the P8 build (`a3652ebaf3`, stripped `19cc8336daa1…`) with the advertisement
+actually live — `TU_MESH=1 TU_TASK=1 VKD3D_SHADER_MODEL=6_6` confirmed in both `PBZ.exe`
+`/proc/<pid>/environ`, and **`dxwrapperConfig` `vkd3dLevel=12_2,vkd3dFeatureLevel=12_2`**, which is
+a knob separate from the env and was still `12_1` in the 77 % run.
+
+- It reached **82 %**, the furthest any build has got, then died at the same
+  `vkCreateComputePipelines Exception 0xc0000005 in Unix call.`
+- **It died at 54 918 mappings**, with `vm.max_map_count = 65 530`. The resource-exhaustion reading
+  above is dead: pipeline creation was not out of maps when it faulted.
+
+  > **Correction, same day.** That process was **not** faulted by the driver: `files/exit_info/exits.json`
+  > records `LOW_MEMORY` (reasonCode 3, `hard=true`) at **03:29:49**, two seconds before the renderer
+  > vanished. Only the 03:06 run carried a real `err:vulkan … 0xc0000005` with no `LOW_MEMORY` at that
+  > time. Every run that "died at N %" after it — including the R2 control below — was an lmkd kill.
+  > The mapping count is still real; the inference drawn from it at the time was wrong.
+- **The R2 baseline (`55823cb5a4`, pre-P6) also fails in the same early window** (44 791 maps), so
+  the wall predates P6/P7/P8. Its exact signature was lost to a container teardown; looseness noted
+  in `LOG.md`.
+- Every run now reaches the wall in ~3 min instead of ~30 because vkd3d's pipeline cache is warm and
+  Fossilize replays recorded pipelines at device creation — the fault is in the **replay** of a
+  cached pipeline, not in compiling it. That is a new and useful frame: the crash needs a warm cache
+  to reproduce quickly.
+- `WINEDEBUG=+seh` is a dead end for the address: it floods the ring buffer, and wine's stderr into
+  logcat is block buffered, so the fatal record is lost with the process.
+
+Next step is a deterministic `TU_CRASHLOG` print pair around `tu_CreateComputePipelines`
+(entry / per stage / after cache) rather than a ptrace-based sampler.
+
 ## CPU and power differential vs the reference driver
 
 Users report that GameHub's rutabaga driver runs games at lower power. There is **no measurement**
