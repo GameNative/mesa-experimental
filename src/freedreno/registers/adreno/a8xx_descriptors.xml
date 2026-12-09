@@ -83,6 +83,17 @@ xsi:schemaLocation="https://gitlab.freedesktop.org/freedreno/ rules-fd.xsd">
 		<!-- For multiplanar: -->
 		<bitfield name="BASE_U_HI" low="0" high="16" variants="DESC_MULTI_PLANE"/>
 		<bitfield name="FLAG_BUFFER_PITCH" low="17" high="24" shr="6" type="uint" variants="DESC_SINGLE_PLANE DESC_MULTI_PLANE"/>
+		<!--
+			ASTC intermediate decode precision.  Decoded from the reference
+			(vendor 26.3) driver, which programs these two bits for
+			VK_EXT_astc_decode_mode: bit 26 selects RGB9E5, bit 28 selects
+			UNORM8, and both clear is the default FP16 decode (or the mode
+			implied by a sRGB format).  ASTC textures are never UBWC
+			compressed and never use QCOM filter weights, so these do not
+			conflict with FLAG_HI or FILTER_OFFSET_Y in practice.
+		-->
+		<bitfield name="ASTC_DECODE_RGB9E5" pos="26" type="boolean" variants="DESC_SINGLE_PLANE"/>
+		<bitfield name="ASTC_DECODE_UNORM8" pos="28" type="boolean" variants="DESC_SINGLE_PLANE"/>
 		<bitfield name="ALL_SAMPLES_CENTER" pos="29" type="boolean" variants="DESC_SINGLE_PLANE"/>
 		<bitfield name="MUTABLEEN" pos="31" type="boolean" variants="DESC_SINGLE_PLANE DESC_WEIGHT"/>
 

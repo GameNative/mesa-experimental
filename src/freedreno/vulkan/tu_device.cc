@@ -343,6 +343,7 @@ get_device_extensions(const struct tu_physical_device *device,
       .KHR_zero_initialize_workgroup_memory = true,
 
       .EXT_4444_formats = true,
+      .EXT_astc_decode_mode = device->info->chip >= A8XX,
       .EXT_attachment_feedback_loop_dynamic_state = true,
       .EXT_attachment_feedback_loop_layout = true,
       .EXT_border_color_swizzle = true,
@@ -617,6 +618,11 @@ tu_get_features(struct tu_physical_device *pdevice,
    features->computeFullSubgroups                = true;
    features->synchronization2                    = true;
    features->textureCompressionASTC_HDR          = pdevice->info->props.has_astc_hdr;
+   /* VK_EXT_astc_decode_mode: the a8xx texture descriptor can decode ASTC
+    * to RGB9E5 as well as UNORM8.  (The extension's own astcDecodeMode
+    * feature was removed from the spec; extension support implies it.)
+    */
+   features->decodeModeSharedExponent            = pdevice->info->chip >= A8XX;
    features->shaderZeroInitializeWorkgroupMemory = true;
    features->dynamicRendering                    = true;
    features->shaderIntegerDotProduct             = true;

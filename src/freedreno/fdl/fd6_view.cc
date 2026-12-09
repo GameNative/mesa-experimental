@@ -387,6 +387,21 @@ fdl6_view_init(struct fdl6_view *view, const struct fdl_layout **layouts,
                       COND(layout->tile_all, A8XX_TEX_MEMOBJ_4_TILE_ALL) |
                       COND(util_format_is_srgb(args->format), A8XX_TEX_MEMOBJ_4_SRGB);
       descriptor[5] = COND(is_mutable, A8XX_TEX_MEMOBJ_5_MUTABLEEN);
+
+      /* VK_EXT_astc_decode_mode: select the ASTC intermediate precision.
+       * The bit positions are taken from the reference driver's
+       * fdl6_view_init<A8XX>: bit 26 selects RGB9E5, bit 28 selects UNORM8,
+       * and both clear is the default FP16 decode.  tu_image_view_init()
+       * only sets this for non-sRGB ASTC views, which never carry QCOM
+       * filter weights (whose fields overlap these bits).
+       */
+      if (args->astc_decode_mode != FDL_ASTC_DECODE_DEFAULT &&
+          !args->filter_width) {
+         if (args->astc_decode_mode == FDL_ASTC_DECODE_RGB9E5)
+            descriptor[5] |= A8XX_TEX_MEMOBJ_5_ASTC_DECODE_RGB9E5;
+         else if (args->astc_decode_mode == FDL_ASTC_DECODE_UNORM8)
+            descriptor[5] |= A8XX_TEX_MEMOBJ_5_ASTC_DECODE_UNORM8;
+      }
       descriptor[6] = A8XX_TEX_MEMOBJ_6_TEX_LINE_OFFSET(pitch * 8) |   /* in bits */
                       A8XX_TEX_MEMOBJ_6_MIPLVLS(args->level_count - 1);
 

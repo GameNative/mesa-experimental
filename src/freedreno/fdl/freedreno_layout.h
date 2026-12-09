@@ -370,6 +370,17 @@ enum fdl_chroma_location {
    FDL_CHROMA_LOCATION_MIDPOINT = 1,
 };
 
+/**
+ * Intermediate precision used to decode ASTC LDR texels.  The default is
+ * FP16; VK_EXT_astc_decode_mode lets an image view select one of the lower
+ * precision modes.  sRGB views always decode narrow and ignore this.
+ */
+enum fdl_astc_decode_mode {
+   FDL_ASTC_DECODE_DEFAULT = 0,
+   FDL_ASTC_DECODE_RGB9E5 = 1,
+   FDL_ASTC_DECODE_UNORM8 = 2,
+};
+
 struct fdl_view_args {
    uint64_t iova;
    uint32_t base_miplevel;
@@ -387,6 +398,8 @@ struct fdl_view_args {
    uint32_t filter_center_x;
    uint32_t filter_center_y;
    uint32_t filter_num_phases;
+
+   enum fdl_astc_decode_mode astc_decode_mode;
 };
 
 #define FDL6_TEX_CONST_DWORDS 16
