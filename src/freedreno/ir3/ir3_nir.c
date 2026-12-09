@@ -1027,6 +1027,36 @@ ir3_nir_lower_io(nir_shader *s)
 }
 
 /**
+ * VK_KHR_fragment_shader_barycentric is advertised only when TU_BARYCENTRIC is
+ * set (tu_device.cc, get_device_extensions), so the lowerings that implement
+ * it must run only then.
+ *
+ * It matters that this is a gate and not a constant: the passes below rewrite
+ * interpolation intrinsics, and a title that never asked for barycentrics must
+ * get exactly the code it would have got before the extension existed.  A
+ * feature that is advertised conditionally but lowered unconditionally is two
+ * different drivers depending on an environment variable nobody set.
+ *
+ * The affected intrinsics are load_barycentric_coord_{pixel,centroid,sample},
+ * load_barycentric_{at_sample,coord_at_sample} and the per-vertex input forms.
+ * The first group only appears when a shader reads gl_BaryCoordEXT -- nir lowers
+ * SYSTEM_VALUE_BARYCENTRIC_{PERSP,LINEAR}_COORD to it in nir_lower_system_values
+ * -- and D3D has no equivalent, so a title running through vkd3d never emits
+ * one.  Gating therefore costs nothing for those titles and keeps the option
+ * honest for the ones that do.
+ */
+static bool
+tu_barycentric_enabled(void)
+{
+   static int enabled = -1;
+
+   if (enabled < 0)
+      enabled = getenv("TU_BARYCENTRIC") != NULL;
+
+   return enabled;
+}
+
+/**
  * Late passes that need to be done after pscreen->finalize_nir()
  */
 void
@@ -1043,14 +1073,17 @@ ir3_nir_post_finalize(struct ir3_shader *shader)
        */
       NIR_PASS(_, s, nir_opt_barycentric, true);
       NIR_PASS(_, s, ir3_nir_lower_load_sample_pos);
-      NIR_PASS(_, s, ir3_nir_lower_barycentric_at_sample);
+      if (tu_barycentric_enabled())
+         NIR_PASS(_, s, ir3_nir_lower_barycentric_at_sample);
       NIR_PASS(_, s, ir3_nir_lower_load_barycentric_at_offset);
       NIR_PASS(_, s, ir3_nir_lower_barycentric_coord_at_offset);
-      NIR_PASS(_, s, ir3_nir_lower_barycentric_coord);
-      /* PerVertexKHR inputs last: it only turns the corner index into the
-       * interpolated loads the passes above already handle.
-       */
-      NIR_PASS(_, s, ir3_nir_lower_pervertex_input);
+      if (tu_barycentric_enabled()) {
+         NIR_PASS(_, s, ir3_nir_lower_barycentric_coord);
+         /* PerVertexKHR inputs last: it only turns the corner index into the
+          * interpolated loads the passes above already handle.
+          */
+         NIR_PASS(_, s, ir3_nir_lower_pervertex_input);
+      }
       NIR_PASS(_, s, nir_lower_fb_read);
       if (compiler->gen == 5)
          NIR_PASS(_, s, ir3_nir_lower_fb_read_offset);
