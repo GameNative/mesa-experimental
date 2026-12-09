@@ -1790,3 +1790,73 @@ extensions, no faults). The install-derived copy is the one shipped, so the rele
 directory now holds only the R3 artifact. The copy in `Hacking/drivers/GN-Turnip_v27.0.0-P6.zip` is
 left in place — it is a historical artifact, and removing files from that collection is not this
 commit's business.
+
+## 2026-12-09 (9) — the cache theory is dead, and the fault is downstream of a hang
+
+A run of `GN-Turnip_v27.0.0-R4` after `mesa_shader_cache` and `fossilize` were deleted, i.e. from a
+completely cold cache, with 45 GB free on `/data`. It was allowed to finish the whole precache before
+being judged.
+
+**The cache-pressure explanation is disproved.** Measured afterwards: 943 MB of `mesa_shader_cache` and
+1.2 GB of `fossilize` were written from scratch — one fifth of the 8 GB cap, on a partition with 45 GB
+free — and the run still faulted. Every earlier attempt to tie the crash to cache size or disk
+pressure is retracted; the correlation was real but it was not the cause.
+
+**The fault is downstream, not the trigger.** The ordering in the log settles the direction:
+
+```
+10:54:56.504  tombstoned: registered intercept for pid 26124, type kDebuggerdJavaBacktrace
+10:54:56.504  app.gamenative: Signal Catcher: reacting to signal 3
+10:54:56.579  crash_dump64: performing dump of process 26124
+10:54:56.8    adreno-gen8-gmu: Preemption Fault: cur=2 R/W=0x50/0x9e7, next=1 R/W=0x488/0x56a
+10:54:56.95   84 x err:vulkan: wait_semaphores vkWaitSemaphores failed, vr -4
+10:55:37.827  XServerScreenKt: onGuestProgramTerminated / Exit called: guest_terminated
+```
+
+Signal 3 is SIGQUIT, the ANR dump — not a crash; `tombstoned` says
+"skipping tombstone file creation due to intercept". So the application hung first and the preemption
+fault is the kernel's failed recovery attempt about 300 ms later, not the thing that broke the run.
+`VK_ERROR_DEVICE_LOST` follows, the game spins on `vkWaitSemaphores`, and the guest terminates 41 s
+after that.
+
+The stall is visible in the frame daemon's own numbers from the same window:
+`sf hold: n=64068 ... over-2.5=9273 max=5769877us period=33359us` — a buffer held 5.77 s against a
+33 ms frame period. The GPU stopped making progress; everything else follows from that.
+
+**When it lands.** The fault coincides with a graphics-stack restart, not with a frame: at
+`10:54:48` `GamescopeCommandQueue: applied 'backend_set_dirty'`, at `10:54:56.990` gamescope selects
+`1280x720@120Hz`, and `XServerScreenKt: Starting up XServerScreen` fires twice in the window
+(`10:54:28` and `10:54:56`). This is the precache-to-gameplay transition with a mode switch, i.e. one
+context being torn down while another is created. That is the shape of the trigger, not a specific
+draw.
+
+**Retraction: P4 is not the cause.** An earlier reading of this session blamed the barycentric
+lowering, on the strength of `b6d88862b51` surviving 40 minutes while `940830485f8` faulted. That
+reading does not survive measurement. The gate added in `dd08972c044` is really in the shipped R4
+binary — disassembling `ir3_nir_post_finalize` shows `getenv@plt` called before
+`ir3_nir_lower_barycentric_at_sample` and again before `ir3_nir_lower_barycentric_coord`, with
+`TU_BARYCENTRIC` unset in the container — so P4's lowerings do not run in P4-gated R4 at all, and R4
+still faulted. The one control survival was base rate, not proof.
+
+Nor can any other commit in the batch be the cause by inspection. Everything that runs for an
+application that does not opt in is inert: the P2 entrypoint is a logging stub, `fdl6_view_init`
+gates its descriptor write on `astc_decode_mode != FDL_ASTC_DECODE_DEFAULT` (the enum's `DEFAULT` is
+0 and every `struct fdl_view_args` in the tree is zero-initialised), the cooperative-matrix pass runs
+only when `nir->info.cs.has_cooperative_matrix` is set, and `setup_input`'s change replaces
+`nir_def_as_intrinsic` with the null-checking `nir_src_as_intrinsic`, which is strictly safer.
+
+**A fast reproducer does not exist yet.** 150 cycles of device create + compute dispatch + device
+destroy on R4 — real submissions, `COOPMAT-OK` 150/150 — added zero faults. Simple context churn is
+not the trigger; the game's actual workload is needed.
+
+**So the state is this.** The hang is the same class as the one that killed the pre-P4 48-minute run,
+and that run predates every commit in this batch. Today it lands in seconds to minutes instead of
+forty-eight. What is not known is whether that shift is a regression, a consequence of the number of
+launch/kill cycles the device has been through, or the base rate of a bursty bug. The one experiment
+that would separate them has still not been run: the reference driver, on PBZ, with NeuralScale off,
+to a cold cache, allowed to reach the same place. If it also dies, the hang is the game and this
+platform; if it does not, it is ours.
+
+**Artifact note.** `GN-Turnip_v27.0.0-R4` advertises 179 extensions unset — 178 as before plus
+`VK_EXT_astc_decode_mode` — so the new advertisement is live and the gated paths leave enumeration
+alone.
