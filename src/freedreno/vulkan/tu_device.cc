@@ -224,6 +224,21 @@ get_device_extensions(const struct tu_physical_device *device,
       (!device->info->props.has_sw_fuse || device->has_raytracing);
    bool has_calibrated_timestamps = device->info->props.has_persistent_counter && device->has_gpu_timestamp;
 
+   /* VK_EXT_depth_range_unrestricted and VK_EXT_frame_boundary are not
+    * advertised even though the vendor driver lists both:
+    *
+    * - depth_range_unrestricted requires window depth outside [0, 1] to
+    *   survive.  tu forces [0, 1] when depthClampEnable is false: a7xx+ gets
+    *   the VK_EXT_depth_clamp_zero_one emulation (or the a8xx
+    *   O_DEPTH_01_CLAMP_EN bit) and a6xx hardware clamps when Z_CLAMP_ENABLE
+    *   is off.  The clear paths clamp too: the clear-attachment 3D blit
+    *   hard-codes [0, 1] and the D32 clear packer maps non-positive values
+    *   to 0.
+    *
+    * - frame_boundary is an annotation for capture tools; mesa's runtime has
+    *   no VkFrameBoundaryEXT plumbing, so an entry here would only pad the
+    *   extension list.
+    */
    *ext = (struct vk_device_extension_table) { .table = {
       .KHR_8bit_storage = device->info->props.storage_8bit,
       .KHR_16bit_storage = device->info->props.storage_16bit,
