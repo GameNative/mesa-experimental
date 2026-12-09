@@ -1248,6 +1248,517 @@ alias_derefs_of(nir_shader *shader, nir_variable *from, nir_variable *to)
    exec_node_remove(&from->node);
 }
 
+/* A front-end temporary that only ever shadows another matrix does not need an
+ * array of its own.  glslang turns `m[i] = v` into load-matrix, insert-element,
+ * store-matrix, and nir_spirv gives each of those its own variable; a single
+ * 64x64 muladd arrives with six 16 KiB temporaries.  The lifetime pass below
+ * cannot merge them, because the accumulator is live across the whole shader
+ * and every temporary's range sits inside it -- but they may run *in place* in
+ * the matrix they shadow: element k of a cooperative matrix is touched only by
+ * the invocation that owns it, so an element-grained operation that reads k
+ * and then writes k disturbs no one else's view, and writing it into the same
+ * array is exactly what the lowering already does when a shader names the
+ * accumulator on both sides.
+ *
+ * T may alias D when all of the following hold:
+ *
+ *  - every instruction that names T is element-grained in T.  Transpose and
+ *    the cmat_call forms (reduce, per-element, tensor) read elements other
+ *    than the one they write, so a variable they name is ineligible outright.
+ *  - T and D have the same type.
+ *  - exactly one matrix D appears opposite T across element-grained pairs
+ *    (cmat_copy, cmat_insert, ...; for cmat_muladd only the C operand counts,
+ *    since A and B are read at other elements and are never written), and D
+ *    relates to T the way a shadow relates to what it shadows: D's live range
+ *    encloses T's, or T is a plain copy of D, or D is already dead when T is
+ *    created.
+ *  - inside T's live range, every instruction that names D names T as well.
+ *    That is what makes the overlap safe: D's cells are T's cells caught
+ *    mid-update, so nothing may read or write D while that update is in
+ *    flight, and the only instructions allowed to are the ones that also
+ *    move T, element by element.
+ */
+struct cmat_matrix_ops {
+   nir_variable *dst;
+   nir_variable *src[3];
+   /* src[i] may be the same array as dst.  True for the operations that read
+    * and write element k and nothing else.
+    */
+   bool pair[3];
+   /* The instruction is not element-grained: no variable it names may alias.
+    */
+   bool opaque;
+};
+
+static nir_variable *
+cmat_deref_var(nir_intrinsic_instr *intr, unsigned idx)
+{
+   nir_deref_instr *deref = nir_src_as_deref(intr->src[idx]);
+   return deref == NULL ? NULL : deref_root_var(deref);
+}
+
+static void
+cmat_matrix_ops(nir_instr *instr, struct cmat_matrix_ops *ops)
+{
+   memset(ops, 0, sizeof(*ops));
+
+   if (instr->type != nir_instr_type_intrinsic)
+      return;
+
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_cmat_load:
+      /* Element k of the matrix comes from the memory side, so only the
+       * destination is a matrix operand.
+       */
+      ops->dst = cmat_deref_var(intr, 0);
+      break;
+
+   case nir_intrinsic_cmat_store:
+      ops->src[0] = cmat_deref_var(intr, 1);
+      break;
+
+   case nir_intrinsic_cmat_construct:
+      ops->dst = cmat_deref_var(intr, 0);
+      break;
+
+   case nir_intrinsic_cmat_extract:
+      /* A single element, at an index the shader chose.  There is no matrix
+       * write to race with, so this constrains nothing.
+       */
+      ops->src[0] = cmat_deref_var(intr, 0);
+      break;
+
+   case nir_intrinsic_cmat_insert:
+      ops->dst = cmat_deref_var(intr, 0);
+      ops->src[0] = cmat_deref_var(intr, 2);
+      ops->pair[0] = true;
+      break;
+
+   case nir_intrinsic_cmat_copy:
+      ops->dst = cmat_deref_var(intr, 0);
+      ops->src[0] = cmat_deref_var(intr, 1);
+      ops->pair[0] = true;
+      break;
+
+   case nir_intrinsic_cmat_transpose:
+      /* dst[row][col] = src[col][row]: the destination is written while the
+       * source is read at the transposed element, so the two are never the
+       * same array.
+       */
+      ops->dst = cmat_deref_var(intr, 0);
+      ops->src[0] = cmat_deref_var(intr, 1);
+      ops->opaque = true;
+      break;
+
+   case nir_intrinsic_cmat_muladd:
+      ops->dst = cmat_deref_var(intr, 0);
+      ops->src[0] = cmat_deref_var(intr, 1);
+      ops->src[1] = cmat_deref_var(intr, 2);
+      ops->src[2] = cmat_deref_var(intr, 3);
+      /* Only the accumulator shares the destination's element: A is read at
+       * [row][kk] and B at [kk][col], so placing the result in either would
+       * overwrite elements other invocations have not read yet.
+       */
+      ops->pair[2] = true;
+      break;
+
+   case nir_intrinsic_cmat_convert:
+   case nir_intrinsic_cmat_scalar_op:
+   case nir_intrinsic_cmat_bitcast:
+      ops->dst = cmat_deref_var(intr, 0);
+      ops->src[0] = cmat_deref_var(intr, 1);
+      ops->pair[0] = true;
+      break;
+
+   case nir_intrinsic_cmat_unary_op:
+      ops->dst = cmat_deref_var(intr, 0);
+      ops->src[0] = cmat_deref_var(intr, 1);
+      ops->pair[0] = true;
+      break;
+
+   case nir_intrinsic_cmat_binary_op:
+      ops->dst = cmat_deref_var(intr, 0);
+      ops->src[0] = cmat_deref_var(intr, 1);
+      ops->src[1] = cmat_deref_var(intr, 2);
+      ops->pair[0] = true;
+      ops->pair[1] = true;
+      break;
+
+   default:
+      break;
+   }
+}
+
+static bool
+cmat_ops_name(struct cmat_matrix_ops *ops, nir_variable *var)
+{
+   if (ops->dst == var)
+      return true;
+
+   for (unsigned s = 0; s < ARRAY_SIZE(ops->src); s++) {
+      if (ops->src[s] == var)
+         return true;
+   }
+
+   return false;
+}
+
+static bool
+cmat_call_names(nir_cmat_call_instr *call, nir_variable *var)
+{
+   for (unsigned p = 0; p < call->num_params; p++) {
+      nir_deref_instr *deref = nir_src_as_deref(call->params[p]);
+      if (deref != NULL && deref_root_var(deref) == var)
+         return true;
+   }
+
+   return false;
+}
+
+/* The live range of one of the variables under consideration, in instruction
+ * indexes.  A front-end temporary is carved out of the matrix it shadows, so
+ * the matrix's range encloses the temporary's, and that is what tells the two
+ * apart when a chain of them names the same matrix from both ends.
+ */
+struct cmat_range {
+   nir_variable *var;
+   unsigned first;
+   unsigned last;
+   /* Named by an instruction that is not element-grained. */
+   bool opaque;
+};
+
+static bool
+cmat_range_contains(const struct cmat_range *outer,
+                    const struct cmat_range *inner)
+{
+   return outer->first <= inner->first && inner->last <= outer->last;
+}
+
+static struct cmat_range *
+cmat_range_for(struct cmat_range *ranges, unsigned count, nir_variable *var)
+{
+   for (unsigned i = 0; i < count; i++) {
+      if (ranges[i].var == var)
+         return &ranges[i];
+   }
+
+   return NULL;
+}
+
+/* Is this instruction the one that writes `var` from `from`?  A handoff (see
+ * below) is only that when the temporary is created there, not merely read.
+ */
+static bool
+cmat_ops_write_from(struct cmat_matrix_ops *ops, nir_variable *var,
+                    nir_variable *from)
+{
+   if (ops->dst != var)
+      return false;
+
+   for (unsigned s = 0; s < ARRAY_SIZE(ops->src); s++) {
+      if (ops->src[s] == from && ops->pair[s])
+         return true;
+   }
+
+   return false;
+}
+
+/* A flat instruction order cannot see a loop's back edge: inside one, an
+ * instruction that sits before a temporary's definition runs again after it.
+ */
+static bool
+cmat_instr_in_loop(nir_instr *instr)
+{
+   for (nir_cf_node *node = instr->block->cf_node.parent; node != NULL;
+        node = node->parent) {
+      if (node->type == nir_cf_node_loop)
+         return true;
+   }
+
+   return false;
+}
+
+/* Is `var` nothing but a copy of `from`?  Then one copy creates it, nothing
+ * writes it afterwards, every use sits in the copy's block, and sharing
+ * storage is a no-op: the copy would copy the matrix onto itself and every use
+ * re-runs after a copy that changed nothing.  This is the shape a whole-matrix
+ * load takes inside a loop (glslang re-loads the matrix for each element
+ * access), where the flat instruction order cannot prove the same thing.
+ */
+static bool
+cmat_is_plain_copy(nir_instr **instrs, unsigned num_instrs, nir_variable *var,
+                   nir_variable *from)
+{
+   nir_block *block = NULL;
+   unsigned writes = 0;
+
+   for (unsigned p = 0; p < num_instrs; p++) {
+      nir_instr *instr = instrs[p];
+      struct cmat_matrix_ops ops;
+      cmat_matrix_ops(instr, &ops);
+
+      if (!cmat_ops_name(&ops, var))
+         continue;
+
+      if (ops.dst != var) {
+         /* Named before it is written anywhere: not a copy of anything. */
+         if (block == NULL)
+            return false;
+         continue;
+      }
+
+      if (writes++ != 0)
+         return false;
+
+      if (instr->type != nir_instr_type_intrinsic)
+         return false;
+
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (intr->intrinsic != nir_intrinsic_cmat_copy ||
+          ops.src[0] != from || !ops.pair[0])
+         return false;
+
+      block = instr->block;
+   }
+
+   if (writes != 1)
+      return false;
+
+   for (unsigned p = 0; p < num_instrs; p++) {
+      struct cmat_matrix_ops ops;
+      cmat_matrix_ops(instrs[p], &ops);
+
+      if (cmat_ops_name(&ops, var) && instrs[p]->block != block)
+         return false;
+   }
+
+   return true;
+}
+
+/* Alias every front-end temporary onto the matrix it shadows and drop the
+ * aliased variables from `vars`, returning the new count.  Runs before the
+ * intrinsics are lowered, while every operation still names its matrix
+ * operand as a deref of a known kind.
+ */
+static unsigned
+cmat_alias_elementwise_temps(nir_shader *shader, nir_variable **vars,
+                             unsigned count)
+{
+   if (count < 2)
+      return count;
+
+   /* Linear instruction order, which is what a live range is measured in. */
+   nir_instr **instrs = NULL;
+   unsigned num_instrs = 0, instrs_alloc = 0;
+
+   nir_foreach_function_impl(impl, shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (num_instrs == instrs_alloc) {
+               instrs_alloc = MAX2(instrs_alloc * 2, 64);
+               instrs = (nir_instr **)realloc(instrs, instrs_alloc * sizeof(*instrs));
+            }
+            instrs[num_instrs++] = instr;
+         }
+      }
+   }
+
+   struct cmat_range *ranges =
+      (struct cmat_range *)calloc(count, sizeof(*ranges));
+
+   for (unsigned round = 0; round < count; round++) {
+      bool changed = false;
+
+      /* The ranges are recomputed every round: an alias rewrites derefs, so
+       * the set of instructions that name a variable is not what it was.
+       */
+      for (unsigned i = 0; i < count; i++) {
+         ranges[i].var = vars[i];
+         ranges[i].first = UINT_MAX;
+         ranges[i].last = 0;
+         ranges[i].opaque = false;
+      }
+
+      for (unsigned p = 0; p < num_instrs; p++) {
+         nir_instr *instr = instrs[p];
+
+         if (instr->type == nir_instr_type_cmat_call) {
+            nir_cmat_call_instr *call = nir_instr_as_cmat_call(instr);
+            for (unsigned i = 0; i < count; i++) {
+               if (vars[i] != NULL && cmat_call_names(call, vars[i]))
+                  ranges[i].opaque = true;
+            }
+            continue;
+         }
+
+         struct cmat_matrix_ops ops;
+         cmat_matrix_ops(instr, &ops);
+
+         for (unsigned i = 0; i < count; i++) {
+            if (vars[i] == NULL || !cmat_ops_name(&ops, vars[i]))
+               continue;
+
+            ranges[i].first = MIN2(ranges[i].first, p);
+            ranges[i].last = MAX2(ranges[i].last, p);
+            ranges[i].opaque |= ops.opaque;
+         }
+      }
+
+      for (unsigned i = 0; i < count && !changed; i++) {
+         if (vars[i] == NULL || ranges[i].opaque)
+            continue;
+
+         /* Every matrix this temporary appears opposite across an
+          * element-grained pair.
+          */
+         nir_variable *partners[8];
+         unsigned num_partners = 0;
+         bool ambiguous = false;
+
+         for (unsigned p = 0; p < num_instrs; p++) {
+            struct cmat_matrix_ops ops;
+            cmat_matrix_ops(instrs[p], &ops);
+
+            if (!cmat_ops_name(&ops, vars[i]))
+               continue;
+
+            for (unsigned s = 0; s < 3; s++) {
+               if (ops.src[s] == NULL || !ops.pair[s])
+                  continue;
+
+               nir_variable *other = ops.dst == vars[i] ? ops.src[s]
+                                    : ops.src[s] == vars[i] ? ops.dst
+                                                            : NULL;
+               if (other == NULL || other == vars[i])
+                  continue;
+
+               bool seen = false;
+               for (unsigned q = 0; q < num_partners; q++)
+                  seen |= partners[q] == other;
+
+               if (seen)
+                  continue;
+
+               /* Too many to reason about: treat it as ambiguous rather than
+                * drop one and let a check that needed it pass.
+                */
+               if (num_partners == ARRAY_SIZE(partners)) {
+                  ambiguous = true;
+                  continue;
+               }
+
+               partners[num_partners++] = other;
+            }
+         }
+
+         /* The anchor: among the partners, the one this temporary is a shadow
+          * of.  Two of them would mean the temporary shadows two matrices at
+          * once, which no chain does.
+          */
+         struct cmat_range *anchor = NULL;
+
+         for (unsigned q = 0; q < num_partners; q++) {
+            struct cmat_range *pr = cmat_range_for(ranges, count, partners[q]);
+            if (pr == NULL || pr->var->type != vars[i]->type)
+               continue;
+
+            /* Three ways for a temporary to be the partner's shadow: its
+             * whole life fits inside the partner's; it is a plain copy of the
+             * partner and nothing else; or the partner is already dead when
+             * the temporary is created and the temporary takes its array
+             * over.  The last form needs the definition to be outside every
+             * loop -- inside one, the flat order can put the partner's last
+             * use before the definition and have that use run again after it.
+             */
+            if (!cmat_range_contains(pr, &ranges[i]) &&
+                !cmat_is_plain_copy(instrs, num_instrs, vars[i], pr->var)) {
+               if (pr->last > ranges[i].first ||
+                   cmat_instr_in_loop(instrs[ranges[i].first]))
+                  continue;
+
+               struct cmat_matrix_ops first_ops;
+               cmat_matrix_ops(instrs[ranges[i].first], &first_ops);
+               if (!cmat_ops_write_from(&first_ops, vars[i], pr->var))
+                  continue;
+            }
+
+            if (anchor != NULL && anchor->var != pr->var)
+               ambiguous = true;
+
+            anchor = pr;
+         }
+
+         if (anchor == NULL || ambiguous || anchor->var == vars[i])
+            continue;
+
+         /* Every other partner has to live inside the anchor as well, or it
+          * would be a matrix whose cells stop matching this one's.
+          */
+         bool safe = true;
+         for (unsigned q = 0; q < num_partners && safe; q++) {
+            struct cmat_range *pr = cmat_range_for(ranges, count, partners[q]);
+            if (pr == NULL || pr->var == anchor->var)
+               continue;
+
+            if (pr->var->type != anchor->var->type ||
+                !cmat_range_contains(anchor, pr))
+               safe = false;
+         }
+
+         /* Nothing may name the anchor inside the temporary's live range
+          * without naming the temporary too, and an instruction that writes
+          * one of the pair may only read the other at the element it writes.
+          */
+         for (unsigned p = ranges[i].first; p <= ranges[i].last && safe; p++) {
+            struct cmat_matrix_ops ops;
+            cmat_matrix_ops(instrs[p], &ops);
+
+            if (cmat_ops_name(&ops, anchor->var) &&
+                !cmat_ops_name(&ops, vars[i])) {
+               safe = false;
+               break;
+            }
+
+            if (ops.dst != vars[i] && ops.dst != anchor->var)
+               continue;
+
+            for (unsigned s = 0; s < 3; s++) {
+               if (ops.src[s] != vars[i] && ops.src[s] != anchor->var)
+                  continue;
+
+               if (!ops.pair[s]) {
+                  safe = false;
+                  break;
+               }
+            }
+         }
+
+         if (!safe)
+            continue;
+
+         alias_derefs_of(shader, vars[i], anchor->var);
+         vars[i] = NULL;
+         changed = true;
+      }
+
+      if (!changed)
+         break;
+   }
+
+   unsigned live = 0;
+   for (unsigned i = 0; i < count; i++) {
+      if (vars[i] != NULL)
+         vars[live++] = vars[i];
+   }
+
+   free(ranges);
+   free(instrs);
+   return live;
+}
+
 static void
 cmat_share_shared_storage(nir_shader *shader, nir_variable **vars,
                           unsigned count)
@@ -1434,6 +1945,12 @@ tu_nir_lower_cooperative_matrix(nir_shader *shader, unsigned subgroup_size)
     */
    progress |= nir_fixup_deref_types(shader);
    progress |= nir_fixup_deref_modes(shader);
+
+   /* Before anything is lowered: fold the front end's element-grained
+    * temporaries into the matrices they shadow, so a 64x64 accumulator costs
+    * one 16 KiB array instead of six.
+    */
+   cmat_var_count = cmat_alias_elementwise_temps(shader, cmat_vars, cmat_var_count);
 
    nir_foreach_function_impl(impl, shader) {
       bool impl_progress = false;

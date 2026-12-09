@@ -19,20 +19,26 @@ adb shell 'cd /data/local/tmp && TU_COOPMAT=1 ./cm_smoke_n16 /data/local/tmp/tur
 `CM_LOADSTORE=1` runs the `coopMatLoad`/`coopMatStore` variant instead of the element-at-a-time one.
 They are different lowerings and both have to pass.
 
-`cm_smoke_n32` and `cm_smoke_n64` exist to prove the opposite: those shapes need more shared memory
-than the device has (33 792 B and 57 344 B against 32 768 B), so the driver does not advertise them,
-and the harness reports `RESULT: NO-MATCHING-SHAPE`. Advertising them would not fail an API call —
-ir3 calls `exit(1)` — so this is a test of the property list, not just of the lowering.
+`cm_smoke_n32` and `cm_smoke_n64` are the same shader at N=32 and N=64. All three shapes are
+advertised: the lowering gives each matrix one shared array and folds the front end's element-wise
+temporaries into it, so M=64 N=16 K=8 costs 6 656 B, N=32 11 264 B and N=64 20 480 B, all inside the
+device's 32 768 B. The harness reports `RESULT: NO-MATCHING-SHAPE` when the property list does not
+carry the shape it was compiled for, which is also what happens to a shape that would not fit --
+that matters because over budget ir3 calls `exit(1)` rather than failing an API call.
 
 The driver must be built with the extension enabled and be **unstripped**: like `mesh-smoke`, the
 harness resolves `vk_icdGetInstanceProcAddr` through `.symtab`, because turnip exports nothing
 usable through `.dynsym`. Strip with `llvm-strip --strip-debug`, never `--strip-all`.
 
-Expected on success:
+Expected on success, once per binary and per `CM_LOADSTORE`:
 
 ```
 RESULT: COOPMAT-OK  64x16x8 float32 muladd is correct (elementwise)
 RESULT: COOPMAT-OK  64x16x8 float32 muladd is correct (coopMatLoad/Store)
+RESULT: COOPMAT-OK  64x32x8 float32 muladd is correct (elementwise)
+RESULT: COOPMAT-OK  64x32x8 float32 muladd is correct (coopMatLoad/Store)
+RESULT: COOPMAT-OK  64x64x8 float32 muladd is correct (elementwise)
+RESULT: COOPMAT-OK  64x64x8 float32 muladd is correct (coopMatLoad/Store)
 ```
 
 A failure prints the count, the first mismatch, the first two rows of both sides, and

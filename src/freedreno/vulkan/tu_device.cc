@@ -2457,20 +2457,29 @@ tu_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
         32, VK_FALSE },
    };
 
-   /* A matrix operand lives in shared memory, and the lowering needs three
-    * copies of it alive at once: the operand itself, the destination of the
-    * op that produced it, and the element-wise temporary the frontend inserts
-    * between them.  So a shape costs about
+   /* A matrix operand lives in shared memory, and the lowering keeps one array
+    * alive per matrix: a front-end temporary that only shadows a matrix (the
+    * load/insert/store chain glslang emits for element access, and the
+    * accumulator copy inside a muladd) is aliased onto that matrix's array
+    * instead of getting one of its own, because every operation in the chain
+    * reads and then writes element k, and element k belongs to a single
+    * invocation.  A shape therefore costs
     *
-    *    3 * (M*K + K*N + M*N) * element size
+    *    (M*K + K*N + M*N) * element size
     *
-    * bytes, which measured exactly 19 968 B for 64x16x8 float32 and 33 792 B
-    * for 64x32x8 -- the second is already past this device's 32 KiB.  A
-    * cooperative matrix that asks for more than the device has does not fail
+    * bytes: 20 480 B for 64x64x8 float32, inside this device's 32 KiB.  The
+    * 3x (operand, the destination that produced it, and an element-wise
+    * temporary) this used to charge was the temporary's own array, which the
+    * pass no longer allocates.
+    *
+    * A cooperative matrix that asks for more than the device has does not fail
     * politely: ir3 finds that it cannot fit one workgroup's waves and calls
     * exit(1) (ir3.c, "compute shader which has workgroup barrier cannot be
     * used"), so a title that trusts this list would lose its process.  Only
-    * shapes that fit are advertised.
+    * shapes that fit are advertised.  This is the live set of one muladd
+    * chain, which is what the advertised surface is made of; a shader that
+    * keeps two accumulators of the same shape live at once costs a second
+    * M*N array on top.
     */
    const unsigned shared_limit = physical_device->info->cs_shared_mem_size;
 
@@ -2480,9 +2489,9 @@ tu_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
       const unsigned bytes_c = cmat_component_bytes(rows[r].c);
 
       for (unsigned n = 64; n >= 16; n /= 2) {
-         const unsigned bytes = 3u * (64u * rows[r].k * bytes_a +
-                                      rows[r].k * n * bytes_b +
-                                      64u * n * bytes_c);
+         const unsigned bytes = 64u * rows[r].k * bytes_a +
+                                rows[r].k * n * bytes_b +
+                                64u * n * bytes_c;
 
          if (bytes > shared_limit)
             continue;
