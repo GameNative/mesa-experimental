@@ -15,9 +15,23 @@
  * agree with each other and with the reference.  That makes an accidental
  * perspective correction as visible as a missing one.
  *
+ * Two further modes cover the interpolation locations that cost nothing to
+ * get wrong until something draws an edge:
+ *   BARY_CENTROID=1  centroid-qualified input + interpolateAtCentroid against
+ *                    the CPU value at the pixel centre, and the guarantee
+ *                    that a centroid on a partially covered pixel stays
+ *                    inside the triangle.
+ *   BARY_SAMPLE=1    sample-qualified input + interpolateAtSample(gl_SampleID)
+ *                    into a 4x (or 2x) multisampled target, compared sample
+ *                    by sample against the standard sample positions.
+ * Both read the multisampled image sample by sample: it cannot be copied to a
+ * buffer, and a resolve would average away the very values under test.
+ *
  * Run with TU_BARYCENTRIC=1, or the extension is not advertised:
  *   TU_BARYCENTRIC=1 ./bary_smoke /data/local/tmp/turnip/libvulkan_freedreno.so
  *   TU_BARYCENTRIC=1 BARY_PERSP=0 ./bary_smoke <driver.so>
+ *   TU_BARYCENTRIC=1 BARY_CENTROID=1 ./bary_smoke <driver.so>
+ *   TU_BARYCENTRIC=1 BARY_SAMPLE=1 ./bary_smoke <driver.so>
  *
  * Entry points are resolved from .symtab plus the dlopen load bias: turnip
  * exports nothing usable through .dynsym, so the Vulkan loader cannot open it.
@@ -39,6 +53,7 @@
 
 #define W 64
 #define H 64
+#define MAX_SAMPLES 4
 
 typedef PFN_vkVoidFunction (*PFN_GIPA)(VkInstance, const char *);
 typedef PFN_vkVoidFunction (*PFN_GDPA)(VkDevice, const char *);
@@ -153,6 +168,50 @@ barycentric(const double *a, const double *b, const double *c, double px,
    out[2] = 1.0 - wa - wb;
 }
 
+static unsigned
+sample_count_to_uint(VkSampleCountFlagBits samples)
+{
+   switch (samples) {
+   case VK_SAMPLE_COUNT_2_BIT:
+      return 2;
+   case VK_SAMPLE_COUNT_4_BIT:
+      return 4;
+   default:
+      return 1;
+   }
+}
+
+/* Vulkan's standard sample locations (the "Standard Sample Locations" table),
+ * (x, y) relative to the upper-left corner of the pixel.  The device reports
+ * standardSampleLocations = true, and the harness checks that, because the
+ * reference is only defensible if these are the positions the rasteriser uses.
+ * vkGetPhysicalDeviceMultisamplePropertiesEXT does not return them -- it only
+ * reports the custom-location grid size -- so they are spelled out here.
+ */
+static const float
+standard_sample_pos[2][MAX_SAMPLES][2] = {
+   /* 2x */
+   { { 0.75f, 0.75f }, { 0.25f, 0.25f } },
+   /* 4x */
+   {
+      { 0.375f, 0.125f },
+      { 0.875f, 0.375f },
+      { 0.125f, 0.625f },
+      { 0.625f, 0.875f },
+   },
+};
+
+/* The expanded read-back lays out one output pixel per (pixel, sample), so a
+ * row is W * nsamples pixels wide and row 0 is still NDC y = -1. */
+static const float *
+expanded_pixel(const void *mapped, int y, int x, unsigned s, unsigned nsamples)
+{
+   return (const float *) ((const char *) mapped +
+                           (((size_t) y * W * nsamples) +
+                            (size_t) x * nsamples + s) * 16);
+}
+
+
 int
 main(int argc, char **argv)
 {
@@ -165,10 +224,21 @@ main(int argc, char **argv)
    const int persp = getenv("BARY_PERSP") != NULL ? atoi(getenv("BARY_PERSP")) : 1;
    const int control = getenv("BARY_CONST") != NULL;
    const int pervertex = getenv("BARY_PERVERTEX") != NULL;
+   const int centroid = getenv("BARY_CENTROID") != NULL;
+   const int sample_mode = getenv("BARY_SAMPLE") != NULL;
+   const int ms_mode = centroid || sample_mode;
+
+   if (control + pervertex + centroid + sample_mode > 1) {
+      printf("choose one of BARY_CONST, BARY_PERVERTEX, BARY_CENTROID, "
+             "BARY_SAMPLE\n");
+      return 2;
+   }
 
    printf("bary_smoke: %s  [%dx%d, %s]\n", drv, W, H,
           control       ? "control: constant colour"
           : pervertex   ? "per-vertex input"
+          : centroid    ? "centroid input + interpolateAtCentroid"
+          : sample_mode ? "sample input + interpolateAtSample(gl_SampleID)"
                         : (persp ? "perspective weights" : "affine weights"));
 
    void *h = dlopen(drv, RTLD_NOW | RTLD_LOCAL);
@@ -295,7 +365,79 @@ main(int argc, char **argv)
       return 1;
    }
 
+   /* ------------------------------------------------------ multisample setup */
+   /* The centroid and sample modes render into a real multisampled colour
+    * target.  RGBA32F is renderable at 4x on this class of hardware; ask the
+    * format rather than assume, and fall back to 2x, whose standard sample
+    * positions have the same centroid (0.5, 0.5).
+    */
+   VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
+   unsigned nsamples = 1;
+   if (ms_mode) {
+      PFN_vkGetPhysicalDeviceImageFormatProperties get_img_fmt =
+         (PFN_vkGetPhysicalDeviceImageFormatProperties)
+            gipa(inst, "vkGetPhysicalDeviceImageFormatProperties");
+      const VkSampleCountFlagBits cands[] = {
+         VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_2_BIT,
+      };
+      for (unsigned i = 0; i < 2; i++) {
+         VkImageFormatProperties ifp;
+         r = get_img_fmt(phys, VK_FORMAT_R32G32B32A32_SFLOAT,
+                         VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+                         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                            VK_IMAGE_USAGE_SAMPLED_BIT,
+                         0, &ifp);
+         if (r == VK_SUCCESS && (ifp.sampleCounts & cands[i])) {
+            samples = cands[i];
+            break;
+         }
+      }
+      CHECK(samples != VK_SAMPLE_COUNT_1_BIT,
+            "multisampled RGBA32F colour target (4x or 2x)");
+      CHECK(props.limits.standardSampleLocations,
+            "standard sample locations (the CPU reference needs them)");
+      if (samples == VK_SAMPLE_COUNT_1_BIT ||
+          !props.limits.standardSampleLocations) {
+         printf("\nRESULT: MSAA-UNSUPPORTED  no standard-location "
+                "multisampled RGBA32F target\n");
+         return 1;
+      }
+      nsamples = sample_count_to_uint(samples);
+
+      /* Informational: the extension reports the custom sample-location grid
+       * size, not the positions.  The positions used by the reference are the
+       * Vulkan standard ones above, which standardSampleLocations guarantees.
+       */
+      PFN_vkGetPhysicalDeviceMultisamplePropertiesEXT get_ms_props =
+         (PFN_vkGetPhysicalDeviceMultisamplePropertiesEXT)
+            gipa(inst, "vkGetPhysicalDeviceMultisamplePropertiesEXT");
+      if (get_ms_props) {
+         VkMultisamplePropertiesEXT msp = {
+            .sType = VK_STRUCTURE_TYPE_MULTISAMPLE_PROPERTIES_EXT,
+         };
+         get_ms_props(phys, samples, &msp);
+         printf("multisample: %ux, sample location grid %ux%u\n", nsamples,
+                msp.maxSampleLocationGridSize.width,
+                msp.maxSampleLocationGridSize.height);
+      } else {
+         printf("multisample: %ux, vkGetPhysicalDeviceMultisamplePropertiesEXT "
+                "unavailable\n", nsamples);
+      }
+   }
+
    /* --------------------------------------------------------------- device */
+   PFN_vkGetPhysicalDeviceFeatures get_feats =
+      (PFN_vkGetPhysicalDeviceFeatures) gipa(inst, "vkGetPhysicalDeviceFeatures");
+   VkPhysicalDeviceFeatures feats = { 0 };
+   get_feats(phys, &feats);
+   if (sample_mode) {
+      CHECK(feats.sampleRateShading, "sampleRateShading (gl_SampleID)");
+      if (!feats.sampleRateShading) {
+         printf("\nRESULT: SAMPLE-ID-UNSUPPORTED  sampleRateShading is false\n");
+         return 1;
+      }
+   }
+
    PFN_vkGetPhysicalDeviceQueueFamilyProperties get_qf =
       (PFN_vkGetPhysicalDeviceQueueFamilyProperties)
          gipa(inst, "vkGetPhysicalDeviceQueueFamilyProperties");
@@ -325,12 +467,19 @@ main(int argc, char **argv)
          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR,
       .fragmentShaderBarycentric = VK_TRUE,
    };
+   /* gl_SampleID is only valid with sampleRateShading enabled.  Enable it when
+    * the device has it (the sample mode checked above that it does); the other
+    * modes neither read gl_SampleID nor turn on sample shading.
+    */
+   VkPhysicalDeviceFeatures enabled_feats = { 0 };
+   enabled_feats.sampleRateShading = feats.sampleRateShading;
    const char *dev_exts[] = { "VK_KHR_fragment_shader_barycentric" };
    VkDeviceCreateInfo dci = {
       .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
       .pNext = &bary_feat,
       .queueCreateInfoCount = 1,
       .pQueueCreateInfos = &qci,
+      .pEnabledFeatures = &enabled_feats,
       .enabledExtensionCount = 1,
       .ppEnabledExtensionNames = dev_exts,
    };
@@ -368,15 +517,21 @@ main(int argc, char **argv)
       .extent = { W, H, 1 },
       .mipLevels = 1,
       .arrayLayers = 1,
-      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .samples = samples,
       .tiling = VK_IMAGE_TILING_OPTIMAL,
+      /* The plain modes copy this image out directly.  The MSAA modes cannot:
+       * a multisampled image is not a legal copy source, so they sample it in
+       * the expansion pass and copy the single-sample expansion instead.
+       */
       .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-               VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+               (ms_mode ? VK_IMAGE_USAGE_SAMPLED_BIT
+                        : VK_IMAGE_USAGE_TRANSFER_SRC_BIT),
       .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
    };
    VkImage img;
    r = create_image(dev, &img_ci, NULL, &img);
-   CHECK(r == VK_SUCCESS, "vkCreateImage (%dx%d) -> %d", W, H, r);
+   CHECK(r == VK_SUCCESS, "vkCreateImage (%dx%d, %ux) -> %d", W, H, nsamples,
+         r);
 
    PFN_vkGetPhysicalDeviceMemoryProperties get_mem_props =
       (PFN_vkGetPhysicalDeviceMemoryProperties)
@@ -407,6 +562,54 @@ main(int argc, char **argv)
          (unsigned long long) mr.size, r);
    bind_img(dev, img, mem, 0);
 
+   /* --------------------------------------------------------- expand image */
+   /* One output pixel per (pixel, sample).  A multisampled image is not a
+    * legal vkCmdCopyImageToBuffer source (srcImage must have a sample count of
+    * one), and a resolve would only return the average of the samples -- the
+    * exact quantity this mode must not lose.  A second pass reads the MSAA
+    * image with texelFetch(sampler2DMS) and writes this image instead.
+    */
+   VkImage exp_img = VK_NULL_HANDLE;
+   VkDeviceMemory exp_mem = VK_NULL_HANDLE;
+   if (ms_mode) {
+      VkImageCreateInfo eci = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = VK_FORMAT_R32G32B32A32_SFLOAT,
+         .extent = { W * (int32_t) nsamples, H, 1 },
+         .mipLevels = 1,
+         .arrayLayers = 1,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                  VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+      };
+      r = create_image(dev, &eci, NULL, &exp_img);
+      CHECK(r == VK_SUCCESS, "vkCreateImage (expand %dx%d) -> %d",
+            W * (int) nsamples, H, r);
+
+      VkMemoryRequirements emr;
+      get_img_req(dev, exp_img, &emr);
+      uint32_t emt = UINT32_MAX;
+      for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
+         if (emr.memoryTypeBits & (1u << i)) {
+            emt = i;
+            break;
+         }
+      }
+      CHECK(emt != UINT32_MAX, "memory type for the expand image");
+      VkMemoryAllocateInfo emai = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+         .allocationSize = emr.size,
+         .memoryTypeIndex = emt,
+      };
+      r = alloc_mem(dev, &emai, NULL, &exp_mem);
+      CHECK(r == VK_SUCCESS, "vkAllocateMemory (expand, %llu B) -> %d",
+            (unsigned long long) emr.size, r);
+      bind_img(dev, exp_img, exp_mem, 0);
+   }
+
    /* Read-back buffer. */
    PFN_vkCreateBuffer create_buf = (PFN_vkCreateBuffer) D(vkCreateBuffer);
    PFN_vkGetBufferMemoryRequirements get_buf_req =
@@ -414,7 +617,7 @@ main(int argc, char **argv)
    PFN_vkBindBufferMemory bind_buf =
       (PFN_vkBindBufferMemory) D(vkBindBufferMemory);
 
-   const VkDeviceSize buf_size = (VkDeviceSize) W * H * 16;
+   const VkDeviceSize buf_size = (VkDeviceSize) W * H * 16 * nsamples;
    VkBufferCreateInfo bci = {
       .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
       .size = buf_size,
@@ -461,7 +664,7 @@ main(int argc, char **argv)
 
    VkAttachmentDescription att = {
       .format = VK_FORMAT_R32G32B32A32_SFLOAT,
-      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .samples = samples,
       .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
       .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
       .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
@@ -515,6 +718,63 @@ main(int argc, char **argv)
    r = create_fb(dev, &fb_ci, NULL, &fb);
    CHECK(r == VK_SUCCESS, "vkCreateFramebuffer -> %d", r);
 
+   /* ------------------------------------------------- expand pass objects */
+   VkImageView exp_view = VK_NULL_HANDLE;
+   VkRenderPass rp_exp = VK_NULL_HANDLE;
+   VkFramebuffer fb_exp = VK_NULL_HANDLE;
+   if (ms_mode) {
+      VkImageViewCreateInfo ev_ci = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+         .image = exp_img,
+         .viewType = VK_IMAGE_VIEW_TYPE_2D,
+         .format = VK_FORMAT_R32G32B32A32_SFLOAT,
+         .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+      };
+      r = create_view(dev, &ev_ci, NULL, &exp_view);
+      CHECK(r == VK_SUCCESS, "vkCreateImageView (expand) -> %d", r);
+
+      VkAttachmentDescription eatt = {
+         .format = VK_FORMAT_R32G32B32A32_SFLOAT,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+         .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+         .initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      };
+      VkAttachmentReference eref = {
+         .attachment = 0,
+         .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      };
+      VkSubpassDescription esub = {
+         .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &eref,
+      };
+      VkRenderPassCreateInfo erp_ci = {
+         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+         .attachmentCount = 1,
+         .pAttachments = &eatt,
+         .subpassCount = 1,
+         .pSubpasses = &esub,
+      };
+      r = create_rp(dev, &erp_ci, NULL, &rp_exp);
+      CHECK(r == VK_SUCCESS, "vkCreateRenderPass (expand) -> %d", r);
+
+      VkFramebufferCreateInfo efb_ci = {
+         .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+         .renderPass = rp_exp,
+         .attachmentCount = 1,
+         .pAttachments = &exp_view,
+         .width = W * (uint32_t) nsamples,
+         .height = H,
+         .layers = 1,
+      };
+      r = create_fb(dev, &efb_ci, NULL, &fb_exp);
+      CHECK(r == VK_SUCCESS, "vkCreateFramebuffer (expand) -> %d", r);
+   }
+
    /* ------------------------------------------------------------- pipeline */
    PFN_vkCreateShaderModule create_sm =
       (PFN_vkCreateShaderModule) D(vkCreateShaderModule);
@@ -533,14 +793,18 @@ main(int argc, char **argv)
    CHECK(r == VK_SUCCESS, "vkCreateShaderModule(vert) -> %d", r);
 
    const uint32_t *frag_code =
-      control     ? bary_frag_const_spv
-      : pervertex ? bary_frag_pervertex_spv
-                  : (persp ? bary_frag_persp_spv : bary_frag_nopersp_spv);
+      control       ? bary_frag_const_spv
+      : pervertex   ? bary_frag_pervertex_spv
+      : centroid    ? bary_frag_centroid_spv
+      : sample_mode ? bary_frag_sample_spv
+                    : (persp ? bary_frag_persp_spv : bary_frag_nopersp_spv);
    const uint32_t frag_len =
-      control     ? BARY_FRAG_CONST_SPV_LEN
-      : pervertex ? BARY_FRAG_PERVERTEX_SPV_LEN
-                  : (persp ? BARY_FRAG_PERSP_SPV_LEN
-                           : BARY_FRAG_NOPERSP_SPV_LEN);
+      control       ? BARY_FRAG_CONST_SPV_LEN
+      : pervertex   ? BARY_FRAG_PERVERTEX_SPV_LEN
+      : centroid    ? BARY_FRAG_CENTROID_SPV_LEN
+      : sample_mode ? BARY_FRAG_SAMPLE_SPV_LEN
+                    : (persp ? BARY_FRAG_PERSP_SPV_LEN
+                             : BARY_FRAG_NOPERSP_SPV_LEN);
 
    VkShaderModuleCreateInfo smf = {
       .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
@@ -550,9 +814,11 @@ main(int argc, char **argv)
    VkShaderModule fsm;
    r = create_sm(dev, &smf, NULL, &fsm);
    CHECK(r == VK_SUCCESS, "vkCreateShaderModule(frag, %s) -> %d",
-         control   ? "constant"
-         : pervertex ? "PerVertexKHR"
-                     : (persp ? "BaryCoordKHR" : "BaryCoordNoPerspKHR"), r);
+         control       ? "constant"
+         : pervertex   ? "PerVertexKHR"
+         : centroid    ? "centroid"
+         : sample_mode ? "sample"
+                       : (persp ? "BaryCoordKHR" : "BaryCoordNoPerspKHR"), r);
 
    VkPushConstantRange pcr = {
       .stageFlags = VK_SHADER_STAGE_VERTEX_BIT,
@@ -607,7 +873,14 @@ main(int argc, char **argv)
    };
    VkPipelineMultisampleStateCreateInfo ms = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
-      .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+      .rasterizationSamples = samples,
+      /* Per-sample shading is what makes gl_SampleID meaningful and what
+       * stores one invocation in each covered sample slot.  The centroid mode
+       * deliberately leaves it off: one invocation per covered pixel, and the
+       * centroid input still lands at the centroid.
+       */
+      .sampleShadingEnable = sample_mode ? VK_TRUE : VK_FALSE,
+      .minSampleShading = sample_mode ? 1.0f : 0.0f,
    };
    VkPipelineColorBlendAttachmentState cba = {
       .colorWriteMask = 0xf,
@@ -638,6 +911,199 @@ main(int argc, char **argv)
       return 1;
    }
 
+   /* ------------------------------------------- expand pipeline (MSAA modes) */
+   VkPipeline pipe_exp = VK_NULL_HANDLE;
+   VkPipelineLayout pl_exp = VK_NULL_HANDLE;
+   VkDescriptorSet dset = VK_NULL_HANDLE;
+   if (ms_mode) {
+      PFN_vkCreateDescriptorSetLayout create_dsl =
+         (PFN_vkCreateDescriptorSetLayout) D(vkCreateDescriptorSetLayout);
+      PFN_vkCreateDescriptorPool create_dp =
+         (PFN_vkCreateDescriptorPool) D(vkCreateDescriptorPool);
+      PFN_vkAllocateDescriptorSets alloc_ds =
+         (PFN_vkAllocateDescriptorSets) D(vkAllocateDescriptorSets);
+      PFN_vkUpdateDescriptorSets update_ds =
+         (PFN_vkUpdateDescriptorSets) D(vkUpdateDescriptorSets);
+      PFN_vkCreateSampler create_sampler =
+         (PFN_vkCreateSampler) D(vkCreateSampler);
+
+      VkShaderModuleCreateInfo ev_sm = {
+         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+         .codeSize = BARY_EXPAND_VERT_SPV_LEN,
+         .pCode = bary_expand_vert_spv,
+      };
+      VkShaderModule evsm;
+      r = create_sm(dev, &ev_sm, NULL, &evsm);
+      CHECK(r == VK_SUCCESS, "vkCreateShaderModule(expand vert) -> %d", r);
+
+      /* The expansion shader needs the sample count as a compile-time
+       * constant to turn its x coordinate back into (pixel, sample).
+       */
+      int spec_s = (int) nsamples;
+      VkSpecializationMapEntry spec_entry = {
+         .constantID = 0,
+         .offset = 0,
+         .size = sizeof(int),
+      };
+      VkSpecializationInfo spec = {
+         .mapEntryCount = 1,
+         .pMapEntries = &spec_entry,
+         .dataSize = sizeof(int),
+         .pData = &spec_s,
+      };
+      VkShaderModuleCreateInfo ef_sm = {
+         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+         .codeSize = BARY_EXPAND_FRAG_SPV_LEN,
+         .pCode = bary_expand_frag_spv,
+      };
+      VkShaderModule efsm;
+      r = create_sm(dev, &ef_sm, NULL, &efsm);
+      CHECK(r == VK_SUCCESS, "vkCreateShaderModule(expand frag) -> %d", r);
+
+      VkPipelineShaderStageCreateInfo estages[2] = {
+         {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .stage = VK_SHADER_STAGE_VERTEX_BIT,
+            .module = evsm,
+            .pName = "main",
+         },
+         {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+            .module = efsm,
+            .pName = "main",
+            .pSpecializationInfo = &spec,
+         },
+      };
+
+      VkDescriptorSetLayoutBinding dslb = {
+         .binding = 0,
+         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+         .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+      };
+      VkDescriptorSetLayoutCreateInfo dsl_ci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .bindingCount = 1,
+         .pBindings = &dslb,
+      };
+      VkDescriptorSetLayout dsl;
+      r = create_dsl(dev, &dsl_ci, NULL, &dsl);
+      CHECK(r == VK_SUCCESS, "vkCreateDescriptorSetLayout -> %d", r);
+
+      VkDescriptorPoolSize dps = {
+         .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+         .descriptorCount = 1,
+      };
+      VkDescriptorPoolCreateInfo dp_ci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+         .maxSets = 1,
+         .poolSizeCount = 1,
+         .pPoolSizes = &dps,
+      };
+      VkDescriptorPool dp;
+      r = create_dp(dev, &dp_ci, NULL, &dp);
+      CHECK(r == VK_SUCCESS, "vkCreateDescriptorPool -> %d", r);
+
+      VkDescriptorSetAllocateInfo dsa = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+         .descriptorPool = dp,
+         .descriptorSetCount = 1,
+         .pSetLayouts = &dsl,
+      };
+      r = alloc_ds(dev, &dsa, &dset);
+      CHECK(r == VK_SUCCESS, "vkAllocateDescriptorSets -> %d", r);
+
+      VkSamplerCreateInfo sam_ci = {
+         .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+         .magFilter = VK_FILTER_NEAREST,
+         .minFilter = VK_FILTER_NEAREST,
+         .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+         .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+         .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+         .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+         .maxLod = 0.0f,
+      };
+      VkSampler sampler;
+      r = create_sampler(dev, &sam_ci, NULL, &sampler);
+      CHECK(r == VK_SUCCESS, "vkCreateSampler (expand) -> %d", r);
+
+      VkDescriptorImageInfo dii = {
+         .sampler = sampler,
+         .imageView = view,
+         .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      };
+      VkWriteDescriptorSet write = {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = dset,
+         .dstBinding = 0,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+         .pImageInfo = &dii,
+      };
+      update_ds(dev, 1, &write, 0, NULL);
+
+      VkPipelineLayoutCreateInfo epl_ci = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+         .setLayoutCount = 1,
+         .pSetLayouts = &dsl,
+      };
+      r = create_pl(dev, &epl_ci, NULL, &pl_exp);
+      CHECK(r == VK_SUCCESS, "vkCreatePipelineLayout (expand) -> %d", r);
+
+      VkPipelineVertexInputStateCreateInfo evi = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+      };
+      VkPipelineInputAssemblyStateCreateInfo eia = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+         .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+      };
+      VkViewport evp = { 0, 0, W * (float) nsamples, H, 0, 1 };
+      VkRect2D esc = { { 0, 0 }, { W * (uint32_t) nsamples, H } };
+      VkPipelineViewportStateCreateInfo evps = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+         .viewportCount = 1,
+         .pViewports = &evp,
+         .scissorCount = 1,
+         .pScissors = &esc,
+      };
+      VkPipelineRasterizationStateCreateInfo ers = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+         .polygonMode = VK_POLYGON_MODE_FILL,
+         .cullMode = VK_CULL_MODE_NONE,
+         .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE,
+         .lineWidth = 1.0f,
+      };
+      VkPipelineMultisampleStateCreateInfo ems = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+         .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+      };
+      VkPipelineColorBlendStateCreateInfo ecb = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+         .attachmentCount = 1,
+         .pAttachments = &cba,
+      };
+      VkGraphicsPipelineCreateInfo egp_ci = {
+         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+         .stageCount = 2,
+         .pStages = estages,
+         .pVertexInputState = &evi,
+         .pInputAssemblyState = &eia,
+         .pViewportState = &evps,
+         .pRasterizationState = &ers,
+         .pMultisampleState = &ems,
+         .pColorBlendState = &ecb,
+         .layout = pl_exp,
+         .renderPass = rp_exp,
+      };
+      r = create_gp(dev, VK_NULL_HANDLE, 1, &egp_ci, NULL, &pipe_exp);
+      CHECK(r == VK_SUCCESS, "vkCreateGraphicsPipelines (expand) -> %d", r);
+      if (r != VK_SUCCESS) {
+         printf("\nRESULT: PIPELINE-FAILED %d  (expand pass)\n", r);
+         return 1;
+      }
+   }
+
    /* --------------------------------------------------------------- submit */
    PFN_vkCreateCommandPool create_pool =
       (PFN_vkCreateCommandPool) D(vkCreateCommandPool);
@@ -652,6 +1118,8 @@ main(int argc, char **argv)
       (PFN_vkCmdEndRenderPass) D(vkCmdEndRenderPass);
    PFN_vkCmdBindPipeline cmd_bind_pipe =
       (PFN_vkCmdBindPipeline) D(vkCmdBindPipeline);
+   PFN_vkCmdBindDescriptorSets cmd_bind_ds =
+      (PFN_vkCmdBindDescriptorSets) D(vkCmdBindDescriptorSets);
    PFN_vkCmdPushConstants cmd_push =
       (PFN_vkCmdPushConstants) D(vkCmdPushConstants);
    PFN_vkCmdDraw cmd_draw = (PFN_vkCmdDraw) D(vkCmdDraw);
@@ -723,25 +1191,99 @@ main(int argc, char **argv)
    cmd_draw(cmd, 3, 1, 0, 0);
    cmd_end_rp(cmd);
 
-   VkImageMemoryBarrier to_src = {
-      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-      .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-      .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-      .image = img,
-      .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
-      .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-      .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
-   };
-   cmd_barrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-               VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &to_src);
-
    VkBufferImageCopy bic = {
       .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
       .imageExtent = { W, H, 1 },
    };
-   cmd_copy(cmd, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rbuf, 1, &bic);
+
+   if (!ms_mode) {
+      VkImageMemoryBarrier to_src = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+         .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .image = img,
+         .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+         .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+      };
+      cmd_barrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                  VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1,
+                  &to_src);
+
+      cmd_copy(cmd, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rbuf, 1, &bic);
+   } else {
+      /* The multisampled target is sampled by the expansion pass.  It must
+       * change layout between the two passes; the expansion image then leaves
+       * colour-attachment layout for the copy.
+       */
+      VkImageMemoryBarrier ms_read = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+         .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .image = img,
+         .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+         .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+      };
+      cmd_barrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                  VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL,
+                  1, &ms_read);
+
+      VkImageMemoryBarrier exp_color = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+         .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+         .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .image = exp_img,
+         .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+         .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+      };
+      cmd_barrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                  VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, NULL,
+                  0, NULL, 1, &exp_color);
+
+      VkRenderPassBeginInfo erpb = {
+         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+         .renderPass = rp_exp,
+         .framebuffer = fb_exp,
+         .renderArea = { { 0, 0 }, { W * (uint32_t) nsamples, H } },
+         .clearValueCount = 1,
+         .pClearValues = &clear,
+      };
+      cmd_begin_rp(cmd, &erpb, VK_SUBPASS_CONTENTS_INLINE);
+      cmd_bind_pipe(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_exp);
+      cmd_bind_ds(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pl_exp, 0, 1, &dset,
+                  0, NULL);
+      cmd_draw(cmd, 3, 1, 0, 0);
+      cmd_end_rp(cmd);
+
+      VkImageMemoryBarrier exp_src = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+         .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .image = exp_img,
+         .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+         .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+      };
+      cmd_barrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                  VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1,
+                  &exp_src);
+
+      VkBufferImageCopy ebic = {
+         .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+         .imageExtent = { W * (uint32_t) nsamples, H, 1 },
+      };
+      cmd_copy(cmd, exp_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rbuf, 1,
+               &ebic);
+   }
 
    end_cb(cmd);
 
@@ -780,6 +1322,7 @@ main(int argc, char **argv)
    int fby = 0, fbx = 0;
    double fgot[3] = { 0 }, fwant[3] = { 0 };
 
+   if (!ms_mode) {
    for (int y = 0; y < H; y++) {
       for (int x = 0; x < W; x++) {
          const float *px = (const float *) ((const char *) mapped +
@@ -872,4 +1415,296 @@ main(int argc, char **argv)
    printf("\nRESULT: BARY-MISMATCH  %d of %d covered pixels wrong\n", bad,
           covered);
    return 1;
+   }
+
+   /* Every covered sample of the MSAA target has been expanded into its own
+    * output pixel: output column x * S + s of row y is sample s of pixel x,y.
+    * A covered sample holds the weights the shader wrote for it; an uncovered
+    * one still holds the clear value (0,0,0,0).
+    */
+
+   if (centroid) {
+      int covered_px = 0, partial_in = 0, partial_out = 0;
+      int bad_px = 0, bad_full = 0, bad_partial = 0;
+      double cworst = 0.0;
+      int cfbx = 0, cfby = 0, cfbs = 0;
+      double cfgot[4] = { 0 }, cfwant[4] = { 0 };
+
+      for (int y = 0; y < H; y++) {
+         for (int x = 0; x < W; x++) {
+            const double nx = 2.0 * (x + 0.5) / W - 1.0;
+            const double ny = 2.0 * (y + 0.5) / H - 1.0;
+            double ref[3];
+            barycentric(a, b, c, nx, ny, ref);
+
+            /* A pixel whose centre is inside must interpolate at the centre:
+             * the centroid of a fully covered pixel is the centre (the
+             * standard 2x and 4x patterns are symmetric about it), and a
+             * partially covered pixel whose centre is covered is the case
+             * the hardware centroid rule is defined around.  A pixel whose
+             * centre is outside keeps only the weaker, spec-defined promise:
+             * the value must land inside both the pixel and the triangle.
+             */
+            const bool centre_in = ref[0] >= 0.0 && ref[1] >= 0.0 &&
+                                   ref[2] >= 0.0;
+
+            double val[MAX_SAMPLES][4];
+            int ncov = 0;
+            for (unsigned s = 0; s < nsamples; s++) {
+               const float *px = expanded_pixel(mapped, y, x, s, nsamples);
+               if (fabs((double) px[0] + px[1] + px[2] - 1.0) < 0.01) {
+                  for (int i = 0; i < 4; i++)
+                     val[ncov][i] = px[i];
+                  ncov++;
+               }
+            }
+            if (ncov == 0)
+               continue;
+
+            covered_px++;
+            const bool full = ncov == (int) nsamples;
+            if (!full) {
+               if (centre_in)
+                  partial_in++;
+               else
+                  partial_out++;
+            }
+
+            bool pixel_bad = false;
+            for (int k = 0; k < ncov; k++) {
+               if (full || centre_in) {
+                  double e = 0.0;
+                  for (int i = 0; i < 3; i++) {
+                     const double d = fabs(val[k][i] - ref[i]);
+                     if (d > e)
+                        e = d;
+                  }
+                  {
+                     const double d = fabs(val[k][3] - ref[0]);
+                     if (d > e)
+                        e = d;
+                  }
+                  if (e > cworst)
+                     cworst = e;
+                  if (e > 2.0 / 255.0) {
+                     if (!pixel_bad && bad_px == 0) {
+                        cfbx = x;
+                        cfby = y;
+                        cfbs = k;
+                        for (int i = 0; i < 4; i++) {
+                           cfgot[i] = val[k][i];
+                           cfwant[i] = i < 3 ? ref[i] : ref[0];
+                        }
+                     }
+                     if (full)
+                        bad_full++;
+                     else
+                        bad_partial++;
+                     pixel_bad = true;
+                  }
+               } else {
+                  /* Centre outside: the centroid must not extrapolate.  All
+                   * three weights have to be non-negative, and the point they
+                   * describe has to be inside this pixel.
+                   */
+                  bool inside = true;
+                  for (int i = 0; i < 3; i++)
+                     if (val[k][i] < -0.002)
+                        inside = false;
+                  if (val[k][3] < -0.002)
+                     inside = false;
+
+                  const double wx = val[k][0] * a[0] + val[k][1] * b[0] +
+                                    val[k][2] * c[0];
+                  const double wy = val[k][0] * a[1] + val[k][1] * b[1] +
+                                    val[k][2] * c[1];
+                  const double fx = (wx + 1.0) * 0.5 * W;
+                  const double fy = (wy + 1.0) * 0.5 * H;
+                  if (!inside || fx < x - 0.002 || fx > x + 1.002 ||
+                      fy < y - 0.002 || fy > y + 1.002) {
+                     if (!pixel_bad && bad_px == 0) {
+                        cfbx = x;
+                        cfby = y;
+                        cfbs = k;
+                        for (int i = 0; i < 4; i++) {
+                           cfgot[i] = val[k][i];
+                           cfwant[i] = i < 3 ? ref[i] : ref[0];
+                        }
+                     }
+                     pixel_bad = true;
+                  }
+               }
+            }
+
+            /* One invocation per pixel, so every covered sample carries the
+             * same value.  A difference here means the centroid mode was
+             * lowered through a per-sample path.
+             */
+            for (int k = 1; k < ncov; k++) {
+               for (int i = 0; i < 4; i++) {
+                  if (fabs(val[k][i] - val[0][i]) > 0.002) {
+                     if (!pixel_bad && bad_px == 0) {
+                        cfbx = x;
+                        cfby = y;
+                        cfbs = k;
+                        for (int j = 0; j < 4; j++) {
+                           cfgot[j] = val[k][j];
+                           cfwant[j] = val[0][j];
+                        }
+                     }
+                     pixel_bad = true;
+                  }
+               }
+            }
+
+            if (pixel_bad)
+               bad_px++;
+         }
+      }
+
+      CHECK(covered_px > 500, "triangle covers pixels (%d of %d)",
+            covered_px, W * H);
+      CHECK(partial_in > 0, "partially covered pixel with centre inside (%d)",
+            partial_in);
+      CHECK(partial_out > 0,
+            "partially covered pixel with centre outside (%d)", partial_out);
+      printf("  worst |error| %.6f, %d of %d covered pixels wrong "
+             "(%d full, %d partial-centre)\n", cworst, bad_px, covered_px,
+             bad_full, bad_partial);
+      if (bad_px) {
+         printf("  first [%d][%d] sample %d: got (%.4f %.4f %.4f %.4f) "
+                "want (%.4f %.4f %.4f %.4f)\n", cfbx, cfby, cfbs, cfgot[0],
+                cfgot[1], cfgot[2], cfgot[3], cfwant[0], cfwant[1],
+                cfwant[2], cfwant[3]);
+      }
+      CHECK(bad_px == 0, "every covered pixel is the centre reference or "
+            "an interior centroid");
+
+      if (bad_px == 0) {
+         printf("\nRESULT: BARY-CENTROID-OK  centroid input and "
+                "interpolateAtCentroid match (%d pixels, %d partial "
+                "centre-in, %d partial centre-out)\n", covered_px,
+                partial_in, partial_out);
+         return 0;
+      }
+      printf("\nRESULT: BARY-CENTROID-MISMATCH  %d of %d covered pixels "
+             "wrong\n", bad_px, covered_px);
+      return 1;
+   }
+
+   /* Sample mode. */
+   {
+      const int si = nsamples == 4 ? 1 : 0;
+      int covered_px = 0, covered_samples = 0, skipped = 0;
+      int bad_samples = 0;
+      double sworst = 0.0;
+      int sfbx = 0, sfby = 0, sfbs = 0;
+      double sfgot[4] = { 0 }, sfwant[4] = { 0 };
+
+      for (int y = 0; y < H; y++) {
+         for (int x = 0; x < W; x++) {
+            bool any = false;
+            for (unsigned s = 0; s < nsamples; s++) {
+               const double sx = standard_sample_pos[si][s][0];
+               const double sy = standard_sample_pos[si][s][1];
+               const double nx = 2.0 * (x + sx) / W - 1.0;
+               const double ny = 2.0 * (y + sy) / H - 1.0;
+               double ref[3];
+               barycentric(a, b, c, nx, ny, ref);
+
+               const float *px = expanded_pixel(mapped, y, x, s, nsamples);
+
+               /* Near an edge the fill rule decides, and a sample point a
+                * thousandth of a unit either way is not a statement about the
+                * interpolator.  Compare only samples comfortably inside, and
+                * require comfortably outside ones to still be the clear.
+                */
+               const bool inside = ref[0] >= 0.01 && ref[1] >= 0.01 &&
+                                   ref[2] >= 0.01;
+               /* Outside means at least one weight is negative; the three sum
+                * to one, so they cannot all be negative at once. */
+               const bool outside = ref[0] <= -0.01 || ref[1] <= -0.01 ||
+                                    ref[2] <= -0.01;
+
+               if (inside) {
+                  any = true;
+                  covered_samples++;
+
+                  double e = 0.0;
+                  for (int i = 0; i < 3; i++) {
+                     const double d = fabs(px[i] - ref[i]);
+                     if (d > e)
+                        e = d;
+                  }
+                  {
+                     const double d = fabs(px[3] - ref[0]);
+                     if (d > e)
+                        e = d;
+                  }
+                  if (e > sworst)
+                     sworst = e;
+
+                  if (e > 2.0 / 255.0) {
+                     if (bad_samples == 0) {
+                        sfbx = x;
+                        sfby = y;
+                        sfbs = s;
+                        for (int i = 0; i < 4; i++) {
+                           sfgot[i] = px[i];
+                           sfwant[i] = i < 3 ? ref[i] : ref[0];
+                        }
+                     }
+                     bad_samples++;
+                  }
+               } else if (outside) {
+                  /* Every sample not covered by the triangle keeps the clear
+                   * value, whatever the shader would have written. */
+                  if (fabs(px[0]) > 1e-6 || fabs(px[1]) > 1e-6 ||
+                      fabs(px[2]) > 1e-6 || fabs(px[3]) > 1e-6) {
+                     if (bad_samples == 0) {
+                        sfbx = x;
+                        sfby = y;
+                        sfbs = s;
+                        for (int i = 0; i < 4; i++) {
+                           sfgot[i] = px[i];
+                           sfwant[i] = 0.0;
+                        }
+                     }
+                     bad_samples++;
+                  }
+               } else {
+                  skipped++;
+               }
+            }
+            if (any)
+               covered_px++;
+         }
+      }
+
+      CHECK(covered_samples > 1000, "triangle covers samples (%d, %ux)",
+            covered_samples, nsamples);
+      printf("  %d uncovered-sample / near-edge sample slots skipped\n",
+             skipped);
+      printf("  worst |error| %.6f, %d of %d covered samples wrong\n", sworst,
+             bad_samples, covered_samples);
+      if (bad_samples) {
+         printf("  first [%d][%d] sample %d: got (%.4f %.4f %.4f %.4f) "
+                "want (%.4f %.4f %.4f %.4f)\n", sfbx, sfby, sfbs, sfgot[0],
+                sfgot[1], sfgot[2], sfgot[3], sfwant[0], sfwant[1],
+                sfwant[2], sfwant[3]);
+      }
+      CHECK(bad_samples == 0, "every covered sample matches the CPU "
+            "reference at its standard sample position");
+
+      if (bad_samples == 0) {
+         printf("\nRESULT: BARY-SAMPLE-OK  sample input and "
+                "interpolateAtSample match on all %d covered samples "
+                "(%ux MSAA, %d pixels)\n", covered_samples, nsamples,
+                covered_px);
+         return 0;
+      }
+      printf("\nRESULT: BARY-SAMPLE-MISMATCH  %d of %d covered samples "
+             "wrong\n", bad_samples, covered_samples);
+      return 1;
+   }
 }

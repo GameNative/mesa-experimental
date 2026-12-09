@@ -4,11 +4,13 @@
 #   ./build.sh            # -> bary_smoke (aarch64), bary_spv.h
 #   ANDROID_NDK=… ./build.sh
 #
-# Three shaders are compiled and embedded in one header: the vertex stage, and
-# the fragment stage twice - once with BaryCoordKHR and once with
-# BaryCoordNoPerspKHR - because the two take different paths through the
-# lowering and the geometry used has w == 1, so both must agree with the same
-# analytic reference.
+# The fragment stage is compiled six times: the two gl_BaryCoordExt variants,
+# the constant control, PerVertexKHR (refused at pipeline creation), and the
+# centroid and per-sample modes.  The centroid/sample modes render into a
+# multisampled colour target and need a second pass that expands each sample
+# into its own single-sample output column, so bary_expand.{vert,frag} exist
+# too.  Everything is embedded in bary_spv.h; the vertex shader is shared and
+# also supplies the barycentric basis attributes the new modes interpolate.
 #
 # The binary is standalone: it dlopens the driver and resolves its entry points
 # from .symtab, because turnip exports nothing usable through .dynsym.
@@ -29,6 +31,10 @@ glslangValidator -V --target-env vulkan1.3 -DBARY_PERSP=1 -o bary_frag_persp.spv
 glslangValidator -V --target-env vulkan1.3 -DBARY_PERSP=0 -o bary_frag_nopersp.spv bary.frag
 glslangValidator -V --target-env vulkan1.3 -o bary_frag_const.spv bary_const.frag
 glslangValidator -V --target-env vulkan1.3 -o bary_frag_pervertex.spv bary_pervertex.frag
+glslangValidator -V --target-env vulkan1.3 -o bary_frag_centroid.spv bary_centroid.frag
+glslangValidator -V --target-env vulkan1.3 -o bary_frag_sample.spv bary_sample.frag
+glslangValidator -V --target-env vulkan1.3 -o bary_expand.vert.spv bary_expand.vert
+glslangValidator -V --target-env vulkan1.3 -o bary_expand.frag.spv bary_expand.frag
 
 python3 - <<'PY'
 import pathlib
@@ -54,6 +60,10 @@ emit("bary_frag_persp.spv", "bary_frag_persp_spv", out)
 emit("bary_frag_nopersp.spv", "bary_frag_nopersp_spv", out)
 emit("bary_frag_const.spv", "bary_frag_const_spv", out)
 emit("bary_frag_pervertex.spv", "bary_frag_pervertex_spv", out)
+emit("bary_frag_centroid.spv", "bary_frag_centroid_spv", out)
+emit("bary_frag_sample.spv", "bary_frag_sample_spv", out)
+emit("bary_expand.vert.spv", "bary_expand_vert_spv", out)
+emit("bary_expand.frag.spv", "bary_expand_frag_spv", out)
 pathlib.Path("bary_spv.h").write_text("\n".join(out) + "\n")
 PY
 
@@ -65,4 +75,5 @@ ls -l bary_smoke
 echo
 echo "run: adb push bary_smoke /data/local/tmp/ && adb shell \\"
 echo "       'cd /data/local/tmp && TU_BARYCENTRIC=1 ./bary_smoke <driver.so>'"
-echo "     BARY_PERSP=0 selects the affine (BaryCoordNoPerspKHR) variant."
+echo "     BARY_PERSP=0 selects the affine variant; BARY_CENTROID=1 and"
+echo "     BARY_SAMPLE=1 select the centroid and per-sample checks."
