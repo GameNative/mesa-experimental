@@ -26,6 +26,7 @@ bool ir3_nir_lower_load_barycentric_at_offset(nir_shader *shader);
 bool ir3_nir_lower_barycentric_coord_at_offset(nir_shader *shader);
 bool ir3_nir_lower_barycentric_coord(nir_shader *shader);
 bool ir3_nir_lower_barycentric_at_sample(nir_shader *shader);
+bool ir3_nir_lower_pervertex_input(nir_shader *shader);
 bool ir3_nir_lower_push_consts_to_preamble(nir_shader *nir,
                                            struct ir3_shader_variant *v);
 bool ir3_nir_lower_driver_params_to_ubo(nir_shader *nir,

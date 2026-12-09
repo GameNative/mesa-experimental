@@ -243,30 +243,28 @@ tu_spirv_to_nir(struct tu_device *dev,
 
    /* VK_KHR_fragment_shader_barycentric, per-vertex (PerVertexKHR) inputs.
     *
-    * Refused here and not later: this is the last point at which the input is
-    * still a variable carrying the per_vertex flag, and ir3 has no way to
-    * satisfy the request in any case.  A per-vertex input is the raw attribute
-    * of one triangle corner; this driver's only source for a fragment input is
-    * the interpolator, which returns a single value interpolated at a single
-    * location, and three corner values cannot be recovered from that plus the
-    * barycentric pair.
-    *
-    * Found the hard way: the first version of this check looked at
-    * nir_var_shader_in variables inside tu_shader_create, by which point the
-    * variable had already been lowered away, so the check passed everything
-    * through and ir3 aborted with a null source.
+    * Implemented in ir3_nir_lower_pervertex_input(), which interpolates the
+    * input at each triangle corner -- an exact way to get the raw attribute.
+    * That works for attributes that live in the varying space, i.e. the user
+    * slots VARYING_SLOT_VAR0 and up.  Builtin slots do not go through it:
+    * tu_link_shaders() gives, for example, VARYING_SLOT_POS a varying
+    * location of its own (position_loc) rather than the location the
+    * fragment input's base is computed from, and setup_input() rejects that
+    * slot for fragment shaders.  Refuse only those, so a shader reading
+    * gl_Position[] per-vertex still gets a clean VK_ERROR_FEATURE_NOT_PRESENT
+    * instead of a wrong value or a compile failure.
     */
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
-      bool per_vertex = false;
+      bool per_vertex_builtin = false;
 
       nir_foreach_variable_in_shader(var, nir) {
-         if (var->data.per_vertex)
-            per_vertex = true;
+         if (var->data.per_vertex && var->data.location < VARYING_SLOT_VAR0)
+            per_vertex_builtin = true;
       }
 
-      if (per_vertex) {
-         mesa_loge("tu: per-vertex (PerVertexKHR) fragment inputs are not "
-                   "supported by this driver");
+      if (per_vertex_builtin) {
+         mesa_loge("tu: per-vertex (PerVertexKHR) access to a builtin "
+                   "fragment input is not supported by this driver");
          *fail_result = VK_ERROR_FEATURE_NOT_PRESENT;
          ralloc_free(nir);
          return NULL;
@@ -3827,17 +3825,11 @@ tu_shader_create(struct tu_device *dev,
 
    /* VK_KHR_fragment_shader_barycentric, per-vertex (PerVertexKHR) interpolants.
     *
-    * Not supported, and not silently wrong: refuse the pipeline.  A per-vertex
-    * input is the raw attribute of a triangle corner, and this driver's only
-    * source for fragment inputs is the interpolator, which produces one
-    * interpolated value at one location -- there is no way to read back the
-    * three corners it came from.  The interpolator's coordinate pair does not
-    * help: three unknowns cannot be recovered from one weighted sum.
-    *
-    * Failing here is the honest half of the advertisement.  gl_BaryCoord* is
-    * implemented and numerically verified (see tests/bary-smoke); PerVertexKHR
-    * is not, so a title that asks for it gets VK_ERROR_FEATURE_NOT_PRESENT and
-    * can fall back, instead of a segfault in the compiler.
+    * Supported: ir3_nir_lower_pervertex_input turns each per-vertex load into
+    * interpolated loads at the three triangle corners, where the interpolator
+    * returns the raw attribute of that corner.  gl_BaryCoord* is implemented
+    * and numerically verified, and the per-vertex path is exercised by
+    * tests/bary-smoke (BARY_PERVERTEX=1).
     */
    shader->per_layer_viewport = info->per_layer_viewport;
    shader->has_mesh_layout = info->has_mesh_layout;
