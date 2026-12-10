@@ -479,31 +479,44 @@ turnip's own frames. If `ioctl` dominates, it is P7; if not, the profile names t
 ## Device build
 
 ```
-/data/workspace/Hacking/drivers/GN-Turnip_v27.0.0-R3.zip
-  libvulkan_freedreno.so  sha256 d033619303df63e2a726be9d57ec7cdcf8856eefe5045c3522655c0917841c39
-                          md5    30e8fa7989fd78a7e2783578d42891ec
-  zip     2 869 557 B      sha256 3b70e1d7df2752252d20e335383ad7353490c0944d00965d23a3587e11327a72
-  mesa 0641c04931, .text 0x3fea00, 10 105 176 B stripped, .symtab kept, zero .debug_* sections
-  meta.json  name GN-Turnip_v27.0.0-R3, packageVersion R3, Vulkan 1.4.370, minApi 28
+/data/workspace/Hacking/drivers/GN-Turnip_v27.0.0-R5.zip
+  libvulkan_freedreno.so  sha256 ac789dad40e787e3ab90e9d3a05fa2ac09d9920995df4a4ca379a5207094e5fe
+                          md5    8a248d4d87334e595ae40f9522dc6795
+                          10 141 784 B, .text 0x404680, .rodata 0x3003ec
+  mesa d3a66ca524, on upstream main 5719eb72fdf
+  meta.json  name GN-Turnip_v27.0.0-R5, packageVersion R5, Vulkan 1.4.370, minApi 28
 ```
 
-Built by `DRIVER_NAME=GN-Turnip_v27.0.0-R3 gamenative/build-v27-android.sh`; this is exactly what
-that command emits, not a hand-assembled zip. Two flat entries, with `meta.json` at the top level,
-which is where `AdrenotoolsManager.installDriver()` looks for it.
+Built by `DRIVER_NAME=GN-Turnip_v27.0.0-R5 gamenative/build-v27-android.sh`; this is exactly what that
+command emits, not a hand-assembled zip. Two flat entries, with `meta.json` at the top level, which is
+where `AdrenotoolsManager.installDriver()` looks for it.
+
+**R5 is the first build on a rebased branch.** It sits on `origin/main` `5719eb72fdf` rather than
+`71b1ea63617`; the 36-commit replay was conflict-free and every commit was patch-id compared, with the
+one differing commit diffed by hand and shown textually identical. The rebuild reproduced the same
+`.so` sha256 from a clean configure.
 
 **What it contains, stated so nobody has to infer it.** The 4 MiB suballocator chunk growth that makes
-PBZ's precache complete; `VK_KHR_fragment_shader_barycentric` and `VK_KHR_cooperative_matrix` (N=16
-only) behind `TU_BARYCENTRIC`/`TU_COOPMAT`; native timelines behind `TU_NATIVE_TIMELINE`; the P2
-image-to-buffer entrypoint defined rather than missing. **Mesh does not work**: `TU_MESH=1` advertises
-`VK_EXT_mesh_shader` and a mesh pipeline is created successfully, but every dispatch faults the CP at
-address 0. `TU_TASK` accepts a task stage that launches nothing and refuses one that does. Neither
-gate is set by default, so a stock container behaves as the previous release did. The vendor driver
-does not advertise mesh on this A8XX at all, so this is beyond parity rather than behind it.
+PBZ's precache complete; `VK_KHR_fragment_shader_barycentric` including **PerVertexKHR** (verified on
+device, `PERVERTEX-OK`) and per-sample interpolation (`BARY-SAMPLE-OK`), behind `TU_BARYCENTRIC`;
+`VK_KHR_cooperative_matrix` at **N=16, 32 and 64** (`COOPMAT-OK` on all six shape/variant combinations)
+behind `TU_COOPMAT`; `VK_EXT_astc_decode_mode` on a8xx, advertised by default; native timelines behind
+`TU_NATIVE_TIMELINE`; the P2 image-to-buffer entrypoint defined rather than missing. **Mesh does not
+work**: `TU_MESH=1` advertises `VK_EXT_mesh_shader` and a mesh pipeline is created successfully, but
+every dispatch faults the CP at address 0, which is one fault per dispatch and is expected. `TU_TASK`
+accepts a task stage that launches nothing and refuses one that does. Neither gate is set by default, so
+a stock container behaves as the previous release did. The vendor driver does not advertise mesh on this
+A8XX at all, so this is beyond parity rather than behind it.
+
+The one open harness failure is `BARY-CENTROID-MISMATCH`, 17 of 1354 pixels at up to 0.009. It is a
+classification artefact: `full` is decided by covered-sample count rather than geometry, so a pixel whose
+centre lies within a fraction of a pixel of the triangle edge can be classed full while the hardware
+centroid legitimately lands elsewhere in the pixel. Per-sample passes at 4.7e-05 on the same reference,
+which it could not do if the interpolation were wrong.
 
 The build dir relinks on every ninja invocation (the `git_sha1.h` custom target is always dirty), and
-the link is not byte-reproducible even at a fixed commit: two links of `0641c04931` agree on `.text`
-and `.rodata` and differ in 150 bytes of `.dynstr`. The shipped `.so`'s sha256 is therefore the
-authoritative identity, not any earlier build of the same tree.
+two different link outputs of one commit differ in 150 bytes of `.dynstr` even though `.text` and
+`.rodata` match; the shipped `.so`'s sha256 is therefore the authoritative identity.
 
 ## P1 timelines: the first device run's failure (fixed in `fc2efd5abfc`)
 

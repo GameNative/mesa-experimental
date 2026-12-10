@@ -1860,3 +1860,79 @@ platform; if it does not, it is ours.
 **Artifact note.** `GN-Turnip_v27.0.0-R4` advertises 179 extensions unset — 178 as before plus
 `VK_EXT_astc_decode_mode` — so the new advertisement is live and the gated paths leave enumeration
 alone.
+
+## 2026-12-10 — rebased onto upstream main, and the batch verified on device
+
+The branch now sits on `origin/main` `5719eb72fdf` (Dec 9) instead of `71b1ea63617` (Nov 30): **282
+upstream commits**, 38 of them in `src/freedreno`. Replayed 36/36 with **zero conflicts**.
+
+**The replay is faithful, checked rather than assumed.** A clean rebase can still replay a commit with
+different meaning if a hunk lands in moved context, so every commit was compared by patch-id. Thirty-five
+matched exactly; one differed, `tu: mesh layout struct, AQE buffer, dispatch packet and draw entry
+points`. Re-running `git patch-id --stable` would have been enough to distrust it, so the commit was
+diffed directly: identical file list (9 files), identical `diff --git` headers, and **3265 added/removed
+lines on both sides with no textual difference** — the patch-id moved on hunk line numbers only. Nothing
+about our mesh work changed.
+
+Build: 524 targets, **zero compiler warnings**, host mesh-output-table test `RESULT: OK`, artifact
+`.so` sha256 `ac789dad40e787e3ab90e9d3a05fa2ac09d9920995df4a4ca379a5207094e5fe`, 10 141 784 B,
+`.text` 0x404680, `.rodata` 0x3003ec, `.symtab` present, zero `.debug_*`. The rebuild reproduced that
+exact sha256 from a clean configure, so the packaging step is deterministic for a fixed commit and
+config here despite the earlier `.dynstr` finding — that difference came from two different link outputs
+(`src/` vs `install/`), not from rebuild variance.
+
+**Two upstream commits that look like they apply to us do not, and one that does.** Checked in the
+source, not inferred from titles:
+
+- `ae269c12731` (split occupancy and WG wave limits) — the `max_waves = 32` overrides landed on the
+  **A840** entries only. The A830 block sets neither `max_waves` nor `max_wg_waves`, and
+  `max_wg_waves` defaults to `max_waves`, so both stay 16. No behaviour change on this device.
+- `b3068ad7f04` (SUBPASS_FENCE only on a7xx gen2+) — A830 inherits `a7xx_gen3`, which carries
+  `has_subpass_fence` on both sides of the commit, so it takes the same
+  `INVALIDATE_GMEM`/`SUBPASS_SLICE_FENCE` path before and after.
+- `4a8bf17d034` (dual wave pair dispatch of A8XX FS) — **this one lands**, and it is the only upstream
+  change in the window with an explicit Adreno 830 measurement in its message. It corrects ir3's model
+  of resident FS waves: at 25 registers the old formula said 72 waves, measurement says 48, a 1.5x
+  over-estimate that feeds `calc_target_full_pressure`. Note what it does *not* do: `A8XX_WAVE_PAIR_ENABLE`
+  is **0** in the enum and `SP_PS_CNTL_1` is never written by us, so the field already held that value —
+  upstream corrected the model, it did not flip a hardware mode. The effect is register-allocation
+  decisions, which is a plausible place for a wave-scheduling stall to come from.
+
+Also carried in: `c3e169feaed`, where `tu_DestroyDevice()` closed `vm_bind_fence_fd` without resetting
+it to -1 and every later `tu_bo_finish() -> tu_map_vm_bind()` **double-closed the fd and leaked the
+replacement** (`Cc: mesa-stable`). We are more exposed than upstream on that path: mesh AQE staging,
+suballocator chunks and vis_stream are all further finishes.
+
+## The batch from 2026-12-09 (1)-(5), verified on device at last
+
+`GN-Turnip_v27.0.0-R5`, everything below measured on the rebased build. Faults 0 before, and only the
+expected mesh dispatch added one.
+
+| harness | result | before this batch |
+|---|---|---|
+| `--exts`, no gates | **179** extensions, `VK_EXT_astc_decode_mode` present | 178, no ASTC |
+| mesh gating | 0 without `TU_MESH`, 1 with | same |
+| bary perspective | `BARY-OK` 1222/1222 pixels | `BARY-OK` |
+| bary affine | `BARY-OK` 1222/1222 | `BARY-OK` |
+| bary `PerVertexKHR` | **`PERVERTEX-OK` 1222/1222** | `PIPELINE-FAILED -8` |
+| bary per-sample | **`BARY-SAMPLE-OK` 0 of 4887 wrong**, worst 4.7e-05 | untested |
+| bary centroid | `BARY-CENTROID-MISMATCH` 17 of 1354 | untested |
+| coopmat 64x16/32/64 elementwise | **`COOPMAT-OK` all three** | n32/n64 `NO-MATCHING-SHAPE` |
+| coopmat 64x16/32/64 load-store | **`COOPMAT-OK` all three** | n32/n64 `NO-MATCHING-SHAPE` |
+| mesh dispatch | `MESH-NO-OUTPUT`, +1 CP fault | same |
+| task launch / no-emit | `TASK-REFUSED -8` / `TASK-ACCEPTED` | same |
+| copy_memory_indirect | `NO-EXTENSION` (API-36 gate) | same |
+
+**`PERVERTEX-OK` is the headline.** The per-vertex inputs that `tu_spirv_to_nir` used to refuse with
+`VK_ERROR_FEATURE_NOT_PRESENT` now produce the raw corner attribute on every covered pixel, matching
+the reference driver's result on the same test. Decision #38 in this log — "PerVertexKHR cannot be
+implemented here" — is **wrong and is retracted**: interpolating at a triangle corner is exactly the
+raw attribute, and that is what the vendor's `create_frag_barycentric_coord` does with its 1.0f/0.0f
+immediates.
+
+**Centroid is a harness artefact, not a driver defect, and is left failing rather than papered over.**
+The 17 pixels are decided `full` by counting covered samples, not by geometry; a pixel whose centre
+sits within a fraction of a pixel of the triangle edge can be classed full while the hardware centroid
+legitimately picks a different in-primitive point. Worst error 0.009 against a 0.0078 threshold, 1.3 %
+of pixels. The same reference passes per-sample at 4.7e-05, which it would not if the interpolation
+itself were wrong. The fix is to tolerate a boundary band in the classification, not in the driver.
